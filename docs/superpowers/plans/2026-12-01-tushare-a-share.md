@@ -1,0 +1,664 @@
+# Tushare A 股数据源 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 让 Glassbench 能对 A 股标的（`600519.SH` / `000001.SZ`）跑完整的多智能体分析链路，行情/三大报表/财务指标/公告走 Tushare，且时点正确、无未来函数。
+
+**Architecture:** Tushare vendor 的代码**全部写在 glassbench 侧**（`backend/deskapp/tushare_*.py`），运行时注册进引擎的 `VENDOR_METHODS`——`TradingAgents/` 是独立的上游 clone，glassbench 从不改它（`variants.py` docstring: "The TradingAgents clone is never edited"）。通过新增一个 `tushare_cn` 变体，把 `tool_vendors` 按方法指向 `tushare`；`tool_vendors` 走 `CURRENT_CONFIG` contextvar，已具备 per-run 隔离（`runconfig.py`）。不选变体 = 美股链路逐字节不变。
+
+**Tech Stack:** Python 3.12 / `requests`（项目已有，零新增依赖）/ `unittest`（项目已有测试框架，不是 pytest）/ Tushare Pro REST（`POST https://api.tushare.pro`）
+
+**Spec:** `docs/superpowers/specs/2026-12-01-tushare-a-share-design.md` —— 实施本计划前先读它；本计划与 spec 的分歧只有一处（文件切分，见下），已标注。
+
+---
+
+## Global Constraints
+
+以下每条都适用于全部任务，不再逐任务重复：
+
+- **零新增 pip 依赖**。只用项目已有的 `requests`；**不装 `tushare` pip 包**（它只是 requests+pandas 的封装，且其内部重试/缓存会与本项目缓存层打架）。
+- **不修改 `TradingAgents/` 下任何文件**。所有引擎接入通过运行时注册 `VENDOR_METHODS` 完成。
+- **不修改 `frontend/src/`**。变体下拉由 `/api/meta` 的 `variants` 通用映射自动渲染（`api.ts:45`）。
+- **不选 `tushare_cn` 变体时，现有 117 个 run 的行为逐字节不变**。
+- **`TUSHARE_TOKEN` 只存在于 `.env`**（权限 0600）。不得进代码库、日志、事件流、错误消息。
+- **所有网络调用必须经过 `TushareClient`**；测试**全部离线**，用手搓 payload（照 `backend/tests/test_free_data.py` 的模式）。
+- **错误必须映射到引擎的三个类型**（`tradingagents/dataflows/errors.py`）：`NoMarketDataError`（无数据）、`VendorUnavailableError`（接口不可达/限频）、`VendorNotConfiguredError`（token 缺失或无效）。**不得返回半截数据或空字符串**。
+- **代码风格**：英文 docstring 与注释（与 `deskapp/` 现有模块一致），`from __future__ import annotations`，类型注解齐全。
+- **测试命名**：描述行为而非实现，句式照 `test_free_data.py`（如 `test_a_ticker_sec_does_not_know_has_no_rows`）。
+- **每个任务结束提交一次**，commit message 用祈使句并说明改了什么（例：`Tushare vendor: adjust prices with the factor known on the as-of date`）。
+
+---
+
+## Review Focus
+
+spec 暗示、但各任务的测试容易漏掉的五类输入/失败模式。**每条都必须在拥有对应代码的任务里补一个测试**（已在各任务的 Step 里指明归属）：
+
+1. **接口返回部分字段** —— Tushare 某个接口少返一个字段时，不能静默少印一列（会让人误以为该指标为零）。→ Task 3
+2. **`as_of_date` 在未来** —— 用户传了今天的日期之后，**不能**取到未来的复权因子或财报。→ Task 4、Task 5
+3. **单次调用的条数上限** —— Tushare 的 `daily` 单次最多 6000 行、`income`/`balancesheet` 最多 100 行。超出必须分页或明确报错，**不得静默截断**。→ Task 3
+4. **除权日的跨日跳空** —— 复权因子在两个交易日之间变化时，两天的历史价必须用同一基准复权，否则技术指标失真。→ Task 4
+5. **token 出现在异常文本里** —— 任何被抛出的异常消息都不得包含 token。→ Task 3
+
+---
+
+## 文件结构
+
+**新增**（6 个模块，每个单一职责；spec 里写的是 3 个文件，此处细分为 6 个——因为"行情"与"报表"承载着两个独立的时点陷阱，分开才能被分别评审）：
+
+| 文件 | 职责 |
+|---|---|
+| `backend/deskapp/tushare_symbols.py` | 标的规范化：`.SH`/`.SZ`/`.HK`/美股 → Tushare 的 `ts_code` |
+| `backend/deskapp/tushare_client.py` | HTTP 调用、错误码映射、限流退避、磁盘缓存 |
+| `backend/deskapp/tushare_market.py` | `get_tushare_stock`、`get_tushare_indicators`（含时点复权） |
+| `backend/deskapp/tushare_statements.py` | 三大报表 + 财务指标（含公告日过滤） |
+| `backend/deskapp/tushare_news.py` | 公告与新闻 |
+| `backend/deskapp/tushare_vendor.py` | `install_tushare_vendor()` + `TUSHARE_METHODS` 映射表 |
+| `backend/tests/test_tushare.py` | 全部离线测试 |
+| `backend/tools/tushare_probe.py` | P0 探测脚本（开发者工具，一次性产出字段映射表） |
+| `docs/tushare-field-map.md` | P0 产物：各接口的真实字段名与样例行 |
+| `docs/tushare-a-share.md` | 用户向用法说明（含追溯调整偏差的告知） |
+
+**修改**：
+
+| 文件 | 改动 |
+|---|---|
+| `backend/deskapp/settings.py` | `KEY_ALLOWLIST` 加 `TUSHARE_TOKEN`；`engine_config()` 加 `tushare_cn` 分支设 `tool_vendors` |
+| `backend/deskapp/variants.py` | `VARIANTS` 加 `tushare_cn` 一项 |
+| `backend/deskapp/api.py` | 启动时调用 `install_tushare_vendor()` |
+| `.env.example` | 加 `TUSHARE_TOKEN=` |
+
+**不改**：`TradingAgents/`、`frontend/src/`、既有 run 数据。
+
+---
+
+### Task 1: 探测 Tushare 响应结构，产出字段映射表
+
+**Files:**
+- Create: `backend/tools/tushare_probe.py`（从 `/tmp/tushare-probe/probe.py` 移入，内容基本不变）
+- Create: `docs/tushare-field-map.md`
+
+**Interfaces:**
+- Consumes: `.env` 里的 `TUSHARE_TOKEN`（运行时读取，**不得打印**）
+- Produces: `docs/tushare-field-map.md` —— 一张表，每个接口一行：`api_name | 请求参数 | 真实字段名（逗号分隔） | 样例行 | 备注`。**后续 Task 4/5/6 的字段名一律以此文件为准**，实现时若与本计划正文写的名字不一致，以映射表为准。
+
+- [ ] **Step 1: 把探测脚本移入仓库并改读仓库外的 token**
+
+把 `/tmp/tushare-probe/probe.py` 复制为 `backend/tools/tushare_probe.py`，改动两处：
+- token 从 `TUSHARE_TOKEN` 环境变量读（`os.environ.get("TUSHARE_TOKEN")`），读不到就 `raise SystemExit("TUSHARE_TOKEN not set")`
+- **删除**所有打印 token 的可能路径；样例行只打印字段名与非敏感数值
+
+- [ ] **Step 2: 运行探测脚本**
+
+Run: `! cd /projects/glassbench && TUSHARE_TOKEN=$(grep '^TUSHARE_TOKEN=' .env | cut -d= -f2-) python3 -I backend/tools/tushare_probe.py`
+
+Expected: 输出 4 段——① 各接口字段映射（`stock_basic`/`trade_cal`/`daily`/`adj_factor`/`daily_basic`/`fina_indicator`/`income`/`balancesheet`/`cashflow`/`announcement`/`news`）② point-in-time 对比 ③ 限流实测（30 次调用耗时与返回码）④ 美股标的 `NVDA` 的行为
+
+**注意**：这个命令会把 token 发往 `api.tushare.pro`（Tushare 官方端点），需要你本人执行。
+
+- [ ] **Step 3: 记录字段映射表**
+
+把 Step 2 的输出整理成 `docs/tushare-field-map.md`，每行形如：
+
+```markdown
+| api_name | 参数 | 字段名 | 样例值 |
+|---|---|---|---|
+| daily | ts_code,start_date,end_date | ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount | ... |
+```
+
+同时在文件开头记下三件事：
+1. **point-in-time 结论**：同一 `end_date` 在不同 `ann_date <=` 上界下，`income` 的 `n_income_attr_p` 是否不同 → 不同即证明存在追溯调整，把具体数字写进去
+2. **错误码实测**：探测中出现的每个非零 `code` 及其 `msg`（Task 3 要按这些码做映射）
+3. **限流实测**：每分钟可调用次数的量级
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add backend/tools/tushare_probe.py docs/tushare-field-map.md
+git commit -m "Tushare probe: map the real response shapes of every endpoint the vendor uses"
+```
+
+---
+
+### Task 2: 标的规范化
+
+**Files:**
+- Create: `backend/deskapp/tushare_symbols.py`
+- Test: `backend/tests/test_tushare.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: `tushare_symbol(raw: str) -> str` —— 返回 Tushare 的 `ts_code` 写法：`600519.SH` / `000001.SZ` 原样保留（**不做** Yahoo 的 `.SH`→`.SS` 转换），`.HK` 保留，裸 6 位数字原样返回（无法判定交易所），其余 `strip().upper()`。
+
+- [ ] **Step 1: 写失败的测试**
+
+在 `backend/tests/test_tushare.py` 中新增（文件头照 `test_free_data.py` 的风格写模块 docstring）：
+
+```python
+class TushareSymbols(unittest.TestCase):
+    def test_shanghai_code_keeps_the_sh_suffix(self):
+        self.assertEqual(tushare_symbols.tushare_symbol("600519.sh"), "600519.SH")
+
+    def test_shenzhen_code_keeps_the_sz_suffix(self):
+        self.assertEqual(tushare_symbols.tushare_symbol("000001.sz"), "000001.SZ")
+
+    def test_a_bare_six_digit_code_is_returned_as_typed(self):
+        """Tushare cannot infer the exchange from a bare code; the caller decides."""
+        self.assertEqual(tushare_symbols.tushare_symbol("600519"), "600519")
+
+    def test_a_us_ticker_is_upper_cased_and_unchanged(self):
+        self.assertEqual(tushare_symbols.tushare_symbol(" nvda "), "NVDA")
+```
+
+导入方式（`deskapp` 是包，`backend/` 在测试的 sys.path 上）：
+```python
+from deskapp import tushare_symbols
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: `ImportError: cannot import name 'tushare_symbols'`
+
+- [ ] **Step 3: 实现 `tushare_symbol()`**
+
+在 `backend/deskapp/tushare_symbols.py`：
+
+```python
+"""Canonical Tushare ts_code for a user-typed symbol.
+
+Tushare spells Shanghai ``.SH`` and Shenzhen ``.SZ``; Yahoo spells Shanghai
+``.SS`` (see the engine's symbols.py). This module keeps the Tushare spelling,
+so ``600519.SH`` survives a round trip.
+"""
+
+from __future__ import annotations
+
+
+def tushare_symbol(raw: str) -> str:
+    """Return the Tushare ``ts_code`` for a user-typed symbol."""
+    if not isinstance(raw, str) or not raw.strip():
+        return raw
+    return raw.strip().upper()
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 4 tests PASS
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add backend/deskapp/tushare_symbols.py backend/tests/test_tushare.py
+git commit -m "Tushare vendor: normalize symbols to the ts_code spelling the API expects"
+```
+
+---
+
+### Task 3: 客户端层——请求、错误映射、限流、缓存
+
+**Files:**
+- Create: `backend/deskapp/tushare_client.py`
+- Modify: `backend/tests/test_tushare.py`
+
+**Interfaces:**
+- Consumes: `TUSHARE_TOKEN` 环境变量；`Task 1` 映射表里记录的真实错误码
+- Produces:
+  ```python
+  TUSHARE_API = "https://api.tushare.pro"
+
+  class TushareClient:
+      def __init__(self, token: str | None = None, cache_dir: Path | None = None,
+                   min_interval: float = 0.05) -> None: ...
+      def call(self, api_name: str, params: dict) -> list[dict]:
+          """POST one Tushare call; returns rows as dicts keyed by the response's field names.
+          Raises NoMarketDataError / VendorUnavailableError / VendorNotConfiguredError."""
+  ```
+  错误映射（按 Task 1 实测的码校准，**实测优先**）：
+  - `code == 0` → 返回 `[dict(zip(fields, item)) for item in items]`
+  - token 无效的码（实测 `-2001` 或 `40002`）→ `VendorNotConfiguredError`，消息**不含 token**
+  - 频率超限的码（实测 `40003` / `40202`）→ `VendorUnavailableError`
+  - 积分/权限不足的码（实测 `40203`）→ `VendorUnavailableError`，消息说明是权限问题
+  - 其他非零码 → `VendorUnavailableError`，消息带原始 `msg`
+  - `requests` 异常（超时/连接失败）→ `VendorUnavailableError`
+
+- [ ] **Step 1: 写失败的测试**
+
+在 `backend/tests/test_tushare.py` 新增 `class TushareClientCalls(unittest.TestCase)`，用一个假 transport（构造 `TushareClient` 后把它的 `_post` 替换成返回预设 payload 的函数）覆盖：
+
+```python
+    def test_a_zero_code_response_becomes_rows(self):
+        """Rows come back as dicts keyed by the response's own field names."""
+        # payload: {"code": 0, "data": {"fields": ["ts_code","close"], "items": [["600519.SH","1500.0"]]}}
+        # -> [{"ts_code": "600519.SH", "close": "1500.0"}]
+
+    def test_an_invalid_token_becomes_a_not_configured_error(self):
+        # payload code=-2001 -> VendorNotConfiguredError, and str(exc) has no token in it
+
+    def test_a_rate_limit_code_becomes_an_unavailable_error(self):
+        # payload code=40003 -> VendorUnavailableError
+
+    def test_an_unknown_error_code_carries_the_message(self):
+        # payload code=99999 msg="weird" -> VendorUnavailableError, "weird" in str(exc)
+
+    def test_a_transport_failure_becomes_an_unavailable_error(self):
+        # _post raises requests.Timeout -> VendorUnavailableError
+
+    def test_a_response_missing_a_field_raises_rather_than_returning_a_short_row(self):
+        """A row that lost a column must not print as a zero; raise instead."""
+        # fields=["ts_code","close"], items=[["600519.SH"]] -> a row with no "close"
+
+    def test_rows_are_cached_and_a_second_call_makes_no_request(self):
+        # tmp_path cache dir; two calls -> the transport is invoked once
+
+    def test_the_cache_key_separates_different_parameters(self):
+        # same api_name, different params -> two transport calls
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: `ImportError: cannot import name 'tushare_client'`
+
+- [ ] **Step 3: 实现 `TushareClient`**
+
+在 `backend/deskapp/tushare_client.py`：
+
+- 从 `tradingagents.dataflows.errors` 导入三个错误类型（该模块无副作用，可直接 import）
+- `_post(api_name, params) -> dict`：用 `requests.post(TUSHARE_API, json={...}, timeout=30)`，body 里带 `{"api_name":..., "token":..., "params":..., "fields":""}`
+- `call(api_name, params)`：走缓存 → `_post` → 按 `code` 分派
+- 缓存：`<cache_dir>/<api_name>-<md5(params)>.json`，存 `{"fields":..., "items":[...]}`；`cache_dir` 为 None 时不缓存
+- 限流：`min_interval` 秒的最小请求间隔（`time.monotonic()` 比较），间隔不足则 `time.sleep` 补足
+- 缓存文件为空或字段不全 → 视为 miss，重新请求（照 `vendors/yahoo/ohlcv.py` 的防毒化处理）
+- 任何异常消息里不出现 token
+
+**Tushare 条数上限的处理**（Review Focus #3）：在 `call` 的返回处检查条数——若 `len(items)` 命中该 api 的上限（日线类 6000、报表类 100，取自 Task 1 映射表），**不静默返回**，抛 `VendorUnavailableError`，消息写明"命中接口条数上限，需要分页"。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 全部 PASS（含 Task 2 的 4 个）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add backend/deskapp/tushare_client.py backend/tests/test_tushare.py
+git commit -m "Tushare vendor: map API error codes to the engine's vendor errors, cache and rate-limit calls"
+```
+
+---
+
+### Task 4: 行情与时点复权
+
+**Files:**
+- Create: `backend/deskapp/tushare_market.py`
+- Modify: `backend/tests/test_tushare.py`
+
+**Interfaces:**
+- Consumes: `TushareClient.call()`、`tushare_symbol()`
+- Produces:
+  ```python
+  def get_tushare_stock(symbol: str, start_date: str, end_date: str) -> str
+  def get_tushare_indicators(symbol: str, indicator: str, as_of_date: str, look_back_days: int) -> str
+  ```
+  两个函数**必须与引擎的 vendor 契约签名一致**（照 `vendors/yahoo/market.py:18` 与 `:68` 的参数名与顺序，参数名要一致，因为引擎按位置传参但 `Annotated` 描述会进 LLM 的工具 schema）。
+
+- [ ] **Step 1: 写失败的测试**
+
+```python
+class TushareMarket(unittest.TestCase):
+    def test_the_price_is_adjusted_with_the_factor_known_on_the_as_of_date(self):
+        """A price is adjusted by the factor in force on the as-of date, not today's factor."""
+
+    def test_a_factor_published_after_the_as_of_date_is_not_used(self):
+        """The as-of filter must not pick up a factor that was published later."""
+
+    def test_both_sides_of_an_ex_dividend_date_use_one_adjustment_basis(self):
+        """A factor change between two trading days must not split the series."""
+
+    def test_an_as_of_date_in_the_future_is_clamped_to_today(self):
+        """Asking for tomorrow must not fetch tomorrow's factor."""
+
+    def test_a_symbol_tushare_does_not_know_has_no_rows(self):
+        """Empty result -> NoMarketDataError, not an empty string."""
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: `ImportError: cannot import name 'tushare_market'`
+
+- [ ] **Step 3: 实现 `get_tushare_stock()`**
+
+- `ts_code = tushare_symbol(symbol)`
+- 取 `daily`（`start_date`/`end_date` 转 `YYYYMMDD`），再取 `adj_factor`（同一区间）
+- **复权基准**：`adj_factor` 按交易日发布。取 **`ts <= end_date`（as-of）的最后一条**因子作为基准，把区间内所有价格乘以 `factor / factor_as_of`，得到"以 as-of 为基准的前复权价"
+- `as_of` 取 `end_date`；若 `end_date` 在未来，clamp 到今天（Review Focus #2）
+- 无行 → `raise NoMarketDataError(symbol, ts_code, "tushare daily returned no rows")`
+- 返回 Markdown 表格字符串，列：`Date | Open | High | Low | Close | Volume | Amount`，按日期升序
+
+- [ ] **Step 4: 实现 `get_tushare_indicators()`**
+
+- 取 `look_back_days` 个自然日窗口的 `daily`（同样按 as-of 基准复权）
+- `indicator` 参数接受引擎会传来的取值（照 `vendors/yahoo/market.py` 的 `get_stock_stats_indicators_window` 支持的那些名字）
+- 返回同 `get_tushare_stock` 的表格格式
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add backend/deskapp/tushare_market.py backend/tests/test_tushare.py
+git commit -m "Tushare vendor: adjust prices with the factor known on the as-of date, not today's"
+```
+
+---
+
+### Task 5: 三大报表与财务指标
+
+**Files:**
+- Create: `backend/deskapp/tushare_statements.py`
+- Modify: `backend/tests/test_tushare.py`
+
+**Interfaces:**
+- Consumes: `TushareClient.call()`、`tushare_symbol()`
+- Produces:
+  ```python
+  def get_tushare_balance_sheet(ticker: str, freq: str = "quarterly", as_of_date: str | None = None) -> str
+  def get_tushare_cashflow(ticker: str, freq: str = "quarterly", as_of_date: str | None = None) -> str
+  def get_tushare_income_statement(ticker: str, freq: str = "quarterly", as_of_date: str | None = None) -> str
+  def get_tushare_fundamentals(ticker: str, as_of_date: str | None = None) -> str
+  ```
+  签名与引擎的 vendor 契约一致（照 `vendors/sec_edgar.py:240/245/255` 与 `vendors/yahoo/fundamentals.py:23`）。
+
+- [ ] **Step 1: 写失败的测试**
+
+```python
+class TushareStatements(unittest.TestCase):
+    def test_a_period_not_announced_by_the_as_of_date_is_invisible(self):
+        """A quarter announced after the as-of date must not appear."""
+
+    def test_a_period_announced_before_the_as_of_date_is_visible(self):
+        """A quarter announced on or before the as-of date appears."""
+
+    def test_each_figure_carries_its_announcement_date(self):
+        """Every printed figure shows the date it was announced, so a reader can judge vintage."""
+
+    def test_the_latest_period_wins(self):
+        """When several rows cover one period, the most recently announced wins."""
+
+    def test_an_as_of_date_in_the_future_is_clamped_to_today(self):
+        """A future as-of must not pull in a not-yet-announced period."""
+
+    def test_a_symbol_tushare_does_not_know_has_no_rows(self):
+        """Empty result -> NoMarketDataError."""
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: `ImportError: cannot import name 'tushare_statements'`
+
+- [ ] **Step 3: 实现三个报表函数**
+
+- 调 `income` / `balancesheet` / `cashflow`，参数 `ts_code` + `period`（按 `freq` 推：quarterly→季报期末，annual→年报期末）
+- **公告日过滤**：`ann_date <= as_of_date`（`as_of_date` 为 None 则不过滤，但 clamp 到今天）
+- 同一 `end_date` 有多行时，取 `ann_date` 最大的一行（最近公告的版本）
+- 输出的每一行都带 `Period End | Announced | <指标列>`，**公告日必须在表里**（Review Focus #2 的落点）
+- 指标列：从映射表里挑该接口最核心的若干列（`income` 取 `revenue`/`operate_profit`/`total_profit`/`n_income`/`n_income_attr_p`；`balancesheet` 取 `total_assets`/`total_liab`/`total_hldr_eqy_exc_min_int`/`money_cap`；`cashflow` 取 `n_cashflow_act`/`n_cashflow_inv_act`/`n_cash_flows_fnc_act`/`c_fr_sale_sg`）。**以映射表的真实字段名为准**
+- **单位**：A 股报表单位是**元**。输出时换算并标注（`total_assets` 等按 1e8 折算成"亿元"并写明），否则分析师会拿它跟美股的"美元"混着看
+- 无行 → `NoMarketDataError`
+
+- [ ] **Step 4: 实现 `get_tushare_fundamentals()`**
+
+- 调 `daily_basic`（某交易日的 `pe_ttm`/`pb`/`ps_ttm`/`total_mv`/`circ_mv`/`turnover_rate`）与 `fina_indicator`（`roe`/`grossprofit_margin`/`netprofit_margin`/`debt_to_assets`）
+- 输出照 `vendors/yahoo/fundamentals.py` 的 `fields` 列表风格：`("Label", value)` 逐行渲染
+- **同样带公告日**：`fina_indicator` 的数值必须带 `ann_date`
+- **未来函数防护**：`daily_basic` 按 `as_of_date` 取那一天的快照（不是今天）；`as_of_date` 在未来 → clamp 到今天
+- `total_mv` 的单位是**万元**，换算成亿元并标注
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add backend/deskapp/tushare_statements.py backend/tests/test_tushare.py
+git commit -m "Tushare vendor: filter statements by announcement date and label every figure with it"
+```
+
+---
+
+### Task 6: 公告与新闻
+
+**Files:**
+- Create: `backend/deskapp/tushare_news.py`
+- Modify: `backend/tests/test_tushare.py`
+
+**Interfaces:**
+- Consumes: `TushareClient.call()`、`tushare_symbol()`
+- Produces: `def get_tushare_news(symbol: str, end_date: str, start_date: str | None = None, limit: int = 1000) -> str`
+
+- [ ] **Step 1: 写失败的测试**
+
+```python
+class TushareNews(unittest.TestCase):
+    def test_announcements_come_back_in_the_requested_window(self):
+        """Rows outside [start_date, end_date] are dropped."""
+
+    def test_a_row_keeps_its_title_and_date(self):
+        """The printed row carries the announcement date and title."""
+
+    def test_no_rows_raises_no_market_data(self):
+        """Empty result -> NoMarketDataError, not an empty string."""
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: `ImportError: cannot import name 'tushare_news'`
+
+- [ ] **Step 3: 实现 `get_tushare_news()`**
+
+- 调 `announcement`（`ts_code` + `start_date`/`end_date`），失败或无行时退到 `news`
+- **公告日期过滤**：`ann_date <= end_date`（与 `as_of` 同一时点口径）
+- 输出表格：`Date | Title | Type`，每条截断到 200 字符
+- 最多 `limit` 条，超出截断但**必须在返回文本末尾写明**"还有 N 条未显示"（不静默截断）
+- 无行 → `NoMarketDataError`
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 全部 PASS
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add backend/deskapp/tushare_news.py backend/tests/test_tushare.py
+git commit -m "Tushare vendor: serve A-share announcements and news within the requested window"
+```
+
+---
+
+### Task 7: 接线——注册、变体、token
+
+**Files:**
+- Create: `backend/deskapp/tushare_vendor.py`
+- Modify: `backend/deskapp/settings.py`（`KEY_ALLOWLIST`、`engine_config()`）
+- Modify: `backend/deskapp/variants.py`（`VARIANTS`）
+- Modify: `backend/deskapp/api.py`（启动时注册）
+- Modify: `.env.example`
+- Modify: `backend/tests/test_tushare.py`
+
+**Interfaces:**
+- Consumes: Task 2/4/5/6 的函数
+- Produces:
+  ```python
+  # backend/deskapp/tushare_vendor.py
+  TUSHARE_METHODS: dict[str, Callable] = {
+      "get_stock_data": get_tushare_stock,
+      "get_indicators": get_tushare_indicators,
+      "get_fundamentals": get_tushare_fundamentals,
+      "get_balance_sheet": get_tushare_balance_sheet,
+      "get_cashflow": get_tushare_cashflow,
+      "get_income_statement": get_tushare_income_statement,
+      "get_news": get_tushare_news,
+  }
+
+  def install_tushare_vendor() -> int:
+      """Register the Tushare vendor into the engine's VENDOR_METHODS. Returns the count."""
+  ```
+  以及变体 id **`tushare_cn`**（`VARIANTS["tushare_cn"]`，带 `label` 与 `detail`）。
+
+- [ ] **Step 1: 写失败的测试**
+
+```python
+class TushareWiring(unittest.TestCase):
+    def test_the_variant_is_listed_for_the_ui(self):
+        """VARIANTS carries a tushare_cn entry with a label and a detail."""
+
+    def test_the_variant_routes_every_tushare_method(self):
+        """engine_config(variant="tushare_cn") names tushare for all seven methods."""
+
+    def test_a_run_without_the_variant_keeps_the_default_vendors(self):
+        """tool_vendors stays empty by default, so the US path is untouched."""
+
+    def test_the_token_is_allowlisted(self):
+        """TUSHARE_TOKEN is in KEY_ALLOWLIST, so load_keys() will read it from .env."""
+
+    def test_install_registers_the_vendor_in_the_engine(self):
+        """After install_tushare_vendor(), the engine's VENDOR_METHODS carry a 'tushare' key."""
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 失败（`VARIANTS` 里没有 `tushare_cn`，`KEY_ALLOWLIST` 里没有 `TUSHARE_TOKEN`）
+
+- [ ] **Step 3: 实现 `tushare_vendor.py`**
+
+```python
+"""The Tushare vendor: the engine's tool implementations, registered at runtime.
+
+The TradingAgents clone is never edited (see deskapp/variants.py). This module
+registers the Tushare implementations into the engine's VENDOR_METHODS, and a
+run selects them through the ``tushare_cn`` variant's ``tool_vendors``.
+"""
+```
+
+- `TUSHARE_METHODS` 按上面的接口块定义
+- `install_tushare_vendor()`：`from tradingagents.dataflows import router as interface`，然后对每个 method 做 `interface.VENDOR_METHODS.setdefault(method, {})["tushare"] = fn`；返回注册的条数（应为 7）
+
+- [ ] **Step 4: 接线 settings / variants / api / .env.example**
+
+- `settings.py` 的 `KEY_ALLOWLIST`：在元组里加 `"TUSHARE_TOKEN"`
+- `settings.py` 的 `engine_config()`：加分支
+  ```python
+  if variant == "tushare_cn":
+      from .tushare_vendor import TUSHARE_METHODS
+      cfg["tool_vendors"] = {m: "tushare" for m in TUSHARE_METHODS}
+  ```
+  （放在既有的 `if variant in ("pit_valuation", ...)` 分支之后）
+- `variants.py` 的 `VARIANTS`：加
+  ```python
+  "tushare_cn": {"label": "Tushare A 股", "detail": "行情、三大报表、财务指标和公告走 Tushare（中国版端点）。仅适用于 A 股标的（.SH/.SZ）；美股标的请用默认变体。"},
+  ```
+- `api.py`：在调用 `load_keys()` 的同一处（启动路径上，早于任何 run）调用 `install_tushare_vendor()`
+- `.env.example`：加 `TUSHARE_TOKEN=`（放在 LLM provider 段之后，注释说明它是 token 不是 API key）
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 跑一遍既有测试，确认没弄坏东西**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest discover -s tests -v`
+Expected: 全部 PASS（尤其 `test_variants.py`、`test_runconfig.py`、`test_free_data.py`）
+
+- [ ] **Step 7: 提交**
+
+```bash
+git add backend/deskapp/tushare_vendor.py backend/deskapp/settings.py backend/deskapp/variants.py backend/deskapp/api.py .env.example backend/tests/test_tushare.py
+git commit -m "Tushare A-share variant: register the vendor at runtime and route the run's tools to it"
+```
+
+---
+
+### Task 8: 端到端验证与用户文档
+
+**Files:**
+- Create: `docs/tushare-a-share.md`
+- Modify: `backend/tests/test_tushare.py`（补一个离线的端到端用例）
+
+**Interfaces:**
+- Consumes: 全部前置任务
+- Produces: `docs/tushare-a-share.md`
+
+- [ ] **Step 1: 写一个离线的端到端测试**
+
+```python
+class TushareEndToEnd(unittest.TestCase):
+    def test_a_run_configured_for_tushare_reaches_the_tushare_implementation(self):
+        """engine_config(variant='tushare_cn') + route_to_vendor lands on the Tushare function.
+
+        Install the vendor, build the run config, then call the engine's router
+        with a stubbed client and assert the Tushare implementation was used.
+        """
+```
+
+- [ ] **Step 2: 运行测试确认通过**
+
+Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Expected: PASS
+
+- [ ] **Step 3: 手工端到端验证（需要真实网络与 token）**
+
+重启服务，跑一个 A 股标的：
+
+```
+! systemctl restart glassbench.service
+```
+
+在 New run 里：变体选 "Tushare A 股"，provider 选 "MiniMax (CN)"，ticker 填 `600519.SH`，模型 id 填 `MiniMax-M3`。
+
+Expected: run 跑完不报错；`/api/runs/<id>/events` 里能看到 `variant.applied` 且 `variant="tushare_cn"`；事件流里每个数据调用能看出走的是 tushare vendor。
+
+- [ ] **Step 4: 确认美股链路未受影响**
+
+同样重启后，用**默认变体**跑一个美股标的（如 `NVDA`），与改动前的行为比对。
+
+Expected: 与改动前一致（美股走的仍是 yfinance / sec_edgar）。
+
+- [ ] **Step 5: 写用户文档**
+
+`docs/tushare-a-share.md` 至少包含：
+1. 怎么申请 token、怎么放进 `.env`
+2. 怎么在 New run 里选变体与 A 股标的
+3. **已知偏差**：A 股报表的数值是"截至今天追溯调整后的值"，与"当时所见的值"可能不同；每期都标了公告日，点时研究请以公告日为准
+4. 哪些数据 Tushare 没有（A 股情绪、逐条研报），因此这些 agent 在 A 股标的上会拿到 `NO_DATA_AVAILABLE`
+5. 复权口径：以 as-of 当天的复权因子为基准的前复权价
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add docs/tushare-a-share.md backend/tests/test_tushare.py
+git commit -m "Tushare A-share: document the setup, the point-in-time caveat and the coverage gaps"
+```
+
+---
+
+## 自检
+
+**Spec 覆盖**：目标 1（完整链路）→ Task 4/5/6/7；目标 2（时点正确）→ Task 4/5 的公告日与复权因子测试；目标 3（不弄坏美股）→ Task 7 的 `test_a_run_without_the_variant_keeps_the_default_vendors` + Task 8 Step 4；目标 4（零新依赖）→ Global Constraints；目标 5（缺失走哨兵）→ Task 4/5/6 的 `NoMarketDataError` 测试。非目标全部未实现，符合 spec。
+
+**Review Focus 五条归属**：#1 → Task 3；#2 → Task 4 + Task 5；#3 → Task 3；#4 → Task 4；#5 → Task 3。
+
+**类型一致性**：`tushare_symbol()` / `TushareClient.call()` / 七个 vendor 函数 / `install_tushare_vendor()` 的名字与签名在引入处与使用处一致；变体 id 全程为 `tushare_cn`，vendor key 全程为 `tushare`。
+
+**比例**：计划 8 个任务、约 55 个步骤，正文无函数体（只有测试断言与接口签名），实现细节留给执行者。
