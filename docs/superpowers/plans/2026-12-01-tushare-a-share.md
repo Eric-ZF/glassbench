@@ -97,7 +97,7 @@ Expected: 输出 4 段——① 各接口字段映射（`stock_basic`/`trade_cal
 
 - [ ] **Step 3: 记录字段映射表**
 
-把 Step 2 的输出整理成 `docs/tushare-field-map.md`，每行形如：
+探测输出已存在（本次会话已跑过，见工作区 `probe1-output.txt` / `probe2-output.txt`，源码 `probe1-source.py` / `probe2-source.py`）。把两个输出整理成 `docs/tushare-field-map.md`，每行形如：
 
 ```markdown
 | api_name | 参数 | 字段名 | 样例值 |
@@ -105,10 +105,14 @@ Expected: 输出 4 段——① 各接口字段映射（`stock_basic`/`trade_cal
 | daily | ts_code,start_date,end_date | ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount | ... |
 ```
 
-同时在文件开头记下三件事：
-1. **point-in-time 结论**：同一 `end_date` 在不同 `ann_date <=` 上界下，`income` 的 `n_income_attr_p` 是否不同 → 不同即证明存在追溯调整，把具体数字写进去
-2. **错误码实测**：探测中出现的每个非零 `code` 及其 `msg`（Task 3 要按这些码做映射）
-3. **限流实测**：每分钟可调用次数的量级
+同时在文件开头记下这几件事（**每一条都是 Task 4/5/6 的实现依据，缺一条就有一处会写错**）：
+
+1. **日期参数语义表**：哪些接口的 `start_date`/`end_date` 是公告日区间、哪些是报告期区间——P0 实测两者不一致（`fina_indicator` 是报告期，`income`/`balancesheet`/`cashflow` 是公告日）
+2. **point-in-time 结论**：每个报告期只返回一行且 `update_flag="1"`（已更正），原始值不可得；把实测的 `ann_date` 与 `n_income_attr_p` 写进去
+3. **重复行**：`cashflow period=...` 返回了 2 行相同数据（vendor 必须去重）
+4. **错误码实测**：探测中出现的每个非零 `code` 及其 `msg`（Task 3 要按这些码做映射）
+5. **接口可用性**：`anns_d`/`news`/`cctv_news`/`irm_qa_sh` 无权限（40203），`announcement` 等不存在（40101），`report_rc` 与 `major_news` 可用
+6. **延迟与单位**：单次调用中位 ~1.5s；`vol` 手、`amount` 千元、`total_share` 万股、`total_mv`/`circ_mv` 万元、报表金额 元
 
 - [ ] **Step 4: 提交**
 
@@ -207,6 +211,10 @@ git commit -m "Tushare vendor: normalize symbols to the ts_code spelling the API
   ```python
   TUSHARE_API = "https://api.tushare.pro"
 
+  def clamp_as_of(date_str: str | None) -> str:
+      """Return date_str as YYYY-MM-DD, or today when it is None or in the future.
+      A future as-of must never pull in data published after the run."""
+
   class TushareClient:
       def __init__(self, token: str | None = None, cache_dir: Path | None = None,
                    min_interval: float = 0.05) -> None: ...
@@ -265,6 +273,7 @@ Expected: `ImportError: cannot import name 'tushare_client'`
 在 `backend/deskapp/tushare_client.py`：
 
 - 从 `tradingagents.dataflows.errors` 导入三个错误类型（该模块无副作用，可直接 import）
+- 实现 `clamp_as_of(date_str)`：`YYYY-MM-DD` 原样返回；`None` → 今天；**在未来的日期 → 今天**（Task 4 与 Task 5 都调它，不要各写一份）
 - `_post(api_name, params) -> dict`：用 `requests.post(TUSHARE_API, json={...}, timeout=30)`，body 里带 `{"api_name":..., "token":..., "params":..., "fields":""}`
 - `call(api_name, params)`：走缓存 → `_post` → 按 `code` 分派
 - 缓存：`<cache_dir>/<api_name>-<md5(params)>.json`，存 `{"fields":..., "items":[...]}`；`cache_dir` 为 None 时不缓存
@@ -404,8 +413,18 @@ Expected: `ImportError: cannot import name 'tushare_statements'`
 
 - [ ] **Step 3: 实现三个报表函数**
 
+**日期参数语义（P0 实测，接口之间不一致，必须照此实现）**：
+
+| 接口 | `start_date`/`end_date` 的含义 | `period` |
+|---|---|---|
+| `income` / `balancesheet` / `cashflow` | **公告日（ann_date）区间** | 可用，取单个报告期 |
+| `fina_indicator` | **报告期（end_date）区间** | 可用，取单个报告期 |
+
+所以：三大报表用 `period` 取指定报告期，或用公告日区间取"截至某日已公告的全部报告"；**`fina_indicator` 绝不能用公告日区间**（P0 实测：窗口 20250101-20251231 返回了 ann_date=20260417 的报告期 20251231，其公告日在窗口外）。
+
 - 调 `income` / `balancesheet` / `cashflow`，参数 `ts_code` + `period`（按 `freq` 推：quarterly→季报期末，annual→年报期末）
 - **公告日过滤**：`ann_date <= as_of_date`（`as_of_date` 为 None 则不过滤，但 clamp 到今天）
+- **去重**：P0 实测 `cashflow period=20250930` 返回 2 行完全相同的数据。渲染前按整行字段元组去重
 - 同一 `end_date` 有多行时，取 `ann_date` 最大的一行（最近公告的版本）
 - 输出的每一行都带 `Period End | Announced | <指标列>`，**公告日必须在表里**（Review Focus #2 的落点）
 - 指标列：从映射表里挑该接口最核心的若干列（`income` 取 `revenue`/`operate_profit`/`total_profit`/`n_income`/`n_income_attr_p`；`balancesheet` 取 `total_assets`/`total_liab`/`total_hldr_eqy_exc_min_int`/`money_cap`；`cashflow` 取 `n_cashflow_act`/`n_cashflow_inv_act`/`n_cash_flows_fnc_act`/`c_fr_sale_sg`）。**以映射表的真实字段名为准**
@@ -465,11 +484,22 @@ Expected: `ImportError: cannot import name 'tushare_news'`
 
 - [ ] **Step 3: 实现 `get_tushare_news()`**
 
-- 调 `announcement`（`ts_code` + `start_date`/`end_date`），失败或无行时退到 `news`
-- **公告日期过滤**：`ann_date <= end_date`（与 `as_of` 同一时点口径）
+**接口选择（P0 实测；计划原定的 `announcement`/`news` 账号无权限）**：
+
+| 接口 | 结果 |
+|---|---|
+| `anns_d`（沪深公告） | 40203 无权限 |
+| `announcement` / `anns` / `announcement_d` / `news_sentiment` / `stock_news` | 40101 接口不存在 |
+| `news` / `cctv_news` / `irm_qa_sh` | 40203 无权限 |
+| **`report_rc`（券商研报）** | **可用**，按 ts_code 过滤，字段含 op_rt(操作评级)/op_pr(目标价)/tp,np(盈利预测) |
+| **`major_news`（重点新闻）** | **可用**，字段 title,pub_time,src,url |
+
+- 主源用 **`report_rc`**（券商研报），它按标的过滤、且带评级与预测，是 A 股账号实际能拿到的最接近"新闻"的东西；`major_news` 作为补充
+- **日期过滤**：`report_date <= end_date`（与 `as_of` 同一时点口径）
 - 输出表格：`Date | Title | Type`，每条截断到 200 字符
 - 最多 `limit` 条，超出截断但**必须在返回文本末尾写明**"还有 N 条未显示"（不静默截断）
 - 无行 → `NoMarketDataError`
+- 沪深公告（`anns_d`）无权限这件事要写进 `docs/tushare-a-share.md` 的覆盖缺口章节
 
 - [ ] **Step 4: 运行测试确认通过**
 
