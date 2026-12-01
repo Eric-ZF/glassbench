@@ -465,11 +465,17 @@ Expected: `ImportError: cannot import name 'tushare_statements'`
 
 - [ ] **Step 4: 实现 `get_tushare_fundamentals()`**
 
-- 调 `daily_basic`（某交易日的 `pe_ttm`/`pb`/`ps_ttm`/`total_mv`/`circ_mv`/`turnover_rate`）与 `fina_indicator`（`roe`/`grossprofit_margin`/`netprofit_margin`/`debt_to_assets`）
+- 调 `daily_basic`（`pe_ttm`/`pb`/`ps_ttm`/`total_mv`/`circ_mv`/`turnover_rate`/`dv_ttm`）与 `fina_indicator`（`roe`/`roe_dt`/`grossprofit_margin`/`netprofit_margin`/`debt_to_assets`/`current_ratio`/`quick_ratio`/`eps`/`bps`/`ocfps`）
+- **`daily_basic` 用日期区间取**（实测支持 `start_date`/`end_date`）：传 `[as_of 的上一交易日, as_of]`，再取 `trade_date` 最大的一行。
+  **不要为每一天发一次请求**——单次调用实测中位 1.5 秒，逐日取会变成几分钟
+- **`fina_indicator` 用 `period` 取**（`start_date`/`end_date` 在这个接口是**报告期**区间，不是公告日区间，见 §1.1 的日期语义表）。
+  取到多行后**按 `ann_date <= as_of` 过滤、去重、取最新报告期**
+- ⚠️ **`gross_margin` 是金额不是毛利率**（实测 `117269735582.09` 元），**`grossprofit_margin` 才是毛利率**（实测 `91.29`）。
+  两个字段只差一个词，用错会把 1170 亿当成 117% 的毛利率印给分析师。**只用 `grossprofit_margin`**
 - 输出照 `vendors/yahoo/fundamentals.py` 的 `fields` 列表风格：`("Label", value)` 逐行渲染
 - **同样带公告日**：`fina_indicator` 的数值必须带 `ann_date`
-- **未来函数防护**：`daily_basic` 按 `as_of_date` 取那一天的快照（不是今天）；`as_of_date` 在未来 → clamp 到今天
-- `total_mv` 的单位是**万元**，换算成亿元并标注
+- **未来函数防护**：`daily_basic` 按 `as_of_date` 取那一天的快照（不是今天）；`as_of_date` 在未来 → 用 `clamp_as_of()` clamp 到今天
+- **单位必须换算并标注**：`total_mv`/`circ_mv` 是**万元**（茅台实测 180909216.61 万元 = 1809.09 亿），换算成**亿元**；`total_share` 是**万股**
 
 - [ ] **Step 5: 运行测试确认通过**
 
