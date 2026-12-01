@@ -287,9 +287,9 @@ a query without one comes back at the interface's cap.
 
 **Call quotas — the headline feed is the fragile one.** On this account `major_news`
 allows **40 calls a day, 30 an hour and 20 a minute**. The live run called the global
-news seven times, and the server refused the later ones with `频率超限(40次/天)`,
-`频率超限(30次/小时)` and `频率超限(20次/分钟)` in turn — the rest of that run's global
-news came back unavailable. So:
+news seven times, and the server refused the later ones — with `频率超限(40次/天)`,
+`频率超限(20次/分钟)` and `频率超限(30次/小时)` — so the rest of that run's global news
+came back unavailable. So:
 
 - the **research-report feed is the reliable one** — it is the ticker feed, and its
   quota is not the tight one;
@@ -350,8 +350,9 @@ not-configured error, check §2 first.
 
 **The caveats that apply to every A-share run:**
 
-1. The statement and indicator figures are the **current, corrected** versions of
-   those report periods — not the versions as published (§4.1).
+1. The statement figures are the **current, corrected** versions of those report
+   periods — not the versions as published (§4.1). The reported indicator ratios
+   carry no correction signal at all (§4.1).
 2. The announcement date on each figure is the vintage of the **announcement** only
    (§4.2).
 3. The income and cash-flow figures are **year-to-date cumulative**; the balance
