@@ -484,22 +484,27 @@ Expected: `ImportError: cannot import name 'tushare_news'`
 
 - [ ] **Step 3: 实现 `get_tushare_news()`**
 
-**接口选择（P0 实测；计划原定的 `announcement`/`news` 账号无权限）**：
+**接口选择（P0 实测 + 官方文档 doc_id=292 / 415 / 176；计划原定的 `announcement`/`news` 账号无权限）**：
 
-| 接口 | 结果 |
-|---|---|
-| `anns_d`（沪深公告） | 40203 无权限 |
-| `announcement` / `anns` / `announcement_d` / `news_sentiment` / `stock_news` | 40101 接口不存在 |
-| `news` / `cctv_news` / `irm_qa_sh` | 40203 无权限 |
-| **`report_rc`（券商研报）** | **可用**，按 ts_code 过滤，字段含 op_rt(操作评级)/op_pr(目标价)/tp,np(盈利预测) |
-| **`major_news`（重点新闻）** | **可用**，字段 title,pub_time,src,url |
+| 接口 | 权限 | 状态 |
+|---|---|---|
+| `anns_d`（沪深公告） | 独立权限 1000 元/年 | 40203 无权限 |
+| `research_report`（券商研究报告，带 `abstr` 摘要） | 独立权限 500 元/年 | 40203 无权限 |
+| `report_rc`（券商**盈利预测**） | 积分：10000 分以上无总量限制 | **可用** ✅ |
+| `major_news`（重点新闻） | 独立权限 | **可用** ✅ |
+| `news` / `cctv_news` / `irm_qa_sh` | 独立权限 | 40203 无权限 |
+| `announcement` / `anns` / `news_sentiment` / `stock_news` | — | 40101 接口不存在 |
 
-- 主源用 **`report_rc`**（券商研报），它按标的过滤、且带评级与预测，是 A 股账号实际能拿到的最接近"新闻"的东西；`major_news` 作为补充
+- 主源用 **`report_rc`**（按 ts_code 过滤，带评级与预测），`major_news` 作为补充
+- **必须显式请求 `fields`**：`fields=""` 的默认返回里**没有** `rating` / `max_price` / `min_price`（P0 实测 16 字段不含这三个，尽管文档标它们"默认显示"）→ vendor 要显式列出所需字段
+- **字段语义（doc_id=292 权威口径，别按名字猜）**：`op_rt`=预测营业收入、`op_pr`=预测营业利润、`tp`=预测利润总额、`np`=预测净利润，**这四个单位都是万元**；`eps`=预测每股收益（元）；`rating`=卖方评级；`max_price`/`min_price`=预测最高/最低目标价（元）
+- **单位必须换算**：万元在茅台这种标的上是 8 位数（19406300 万元 = 1940.63 亿），小盘股是 6 位数 → 渲染时统一折算成**亿元**并写明，否则分析师会把它当脏数据
+- **必须带日期区间**：`report_rc` 不带 `start_date`/`end_date` 会撞条数上限（文档写 3000 条，实测 5000 行）；加上区间后 600519.SH 一个月是 68 行
 - **日期过滤**：`report_date <= end_date`（与 `as_of` 同一时点口径）
-- 输出表格：`Date | Title | Type`，每条截断到 200 字符
+- 输出表格：`Date | Org | Title | Rating | Target | EPS`，标题截断到 200 字符
 - 最多 `limit` 条，超出截断但**必须在返回文本末尾写明**"还有 N 条未显示"（不静默截断）
 - 无行 → `NoMarketDataError`
-- 沪深公告（`anns_d`）无权限这件事要写进 `docs/tushare-a-share.md` 的覆盖缺口章节
+- 沪深公告（`anns_d`）与研报摘要（`research_report`）需另购这件事写进 `docs/tushare-a-share.md` 的覆盖缺口章节
 
 - [ ] **Step 4: 运行测试确认通过**
 
