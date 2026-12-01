@@ -1,4 +1,4 @@
-"""Tushare vendor, offline: symbol normalization and the API client.
+"""Tushare vendor, offline: symbol normalization, the API client and the market data.
 
 Tushare spells Shanghai ``.SH`` and Shenzhen ``.SZ``; the engine's symbols.py rewrites
 ``.SH`` to Yahoo's ``.SS``. The vendor keeps the Tushare spelling, so a Shanghai code
@@ -9,6 +9,11 @@ The client is the only place that talks to Tushare: it maps the API's error code
 the engine's vendor errors, paces the calls, caches the answers and splits a date
 window that comes back at the row cap. Its tests use a hand-made transport instead of
 the network.
+
+The market vendor adjusts prices with the factor in force on the as-of date, never with
+today's factor: a dividend paid later rewrites the whole historical price series, and
+using today's factor would hand the analyst a price that did not exist on the run date.
+Its tests use hand-made daily bars and adjustment factors instead of the network.
 """
 
 from __future__ import annotations
@@ -17,13 +22,13 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
 import requests
 
-from deskapp import tushare_client, tushare_symbols
+from deskapp import tushare_client, tushare_indicators, tushare_market, tushare_symbols
 from tradingagents.dataflows.errors import (
     NoMarketDataError,
     VendorNotConfiguredError,
@@ -347,6 +352,249 @@ class TushareClientCalls(unittest.TestCase):
             rows = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
         self.assertEqual(len(transport.calls), 2)
         self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
+
+
+class _FakeMarket:
+    """A stand-in for the Tushare client: canned rows per interface, recorded calls."""
+
+    def __init__(self, daily=(), factors=()):
+        self.daily = [dict(row) for row in daily]
+        self.factors = [dict(row) for row in factors]
+        self.calls = []
+
+    def call(self, api_name, params, fields=""):
+        self.calls.append((api_name, dict(params), fields))
+        if api_name == "daily":
+            return [dict(row) for row in self.daily]
+        if api_name == "adj_factor":
+            return [dict(row) for row in self.factors]
+        raise AssertionError(f"the market vendor asked for an unexpected interface: {api_name}")
+
+
+def _bar(trade_date, close, vol=1000.0):
+    """One daily bar, shaped like Tushare's: prices in 元, volume in 手."""
+    close = float(close)
+    return {
+        "ts_code": "600519.SH",
+        "trade_date": trade_date,
+        "open": close,
+        "high": close,
+        "low": close,
+        "close": close,
+        "vol": float(vol),
+    }
+
+
+def _factor(trade_date, adj_factor):
+    """One adjustment factor, shaped like Tushare's."""
+    return {"ts_code": "600519.SH", "trade_date": trade_date, "adj_factor": float(adj_factor)}
+
+
+def _weekdays(last_day, count):
+    """The weekdays up to ``last_day``, oldest first."""
+    days = []
+    day = last_day
+    while len(days) < count:
+        if day.weekday() < 5:
+            days.append(day)
+        day -= timedelta(days=1)
+    days.reverse()
+    return days
+
+
+def _weekday_bars(last_day, count, close=100.0, vol=1000.0):
+    """A run of daily bars on the weekdays up to ``last_day``."""
+    return [_bar(day.strftime("%Y%m%d"), close, vol) for day in _weekdays(last_day, count)]
+
+
+def _weekday_factors(last_day, count, factor=1.0):
+    """The adjustment factors for the same weekdays."""
+    return [_factor(day.strftime("%Y%m%d"), factor) for day in _weekdays(last_day, count)]
+
+
+def _table(text):
+    """The rows of a stock-data table: {date: {column: value}}."""
+    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+    columns = lines[0].split(",")
+    table = {}
+    for line in lines[1:]:
+        row = dict(zip(columns, line.split(",")))
+        table[row["Date"]] = row
+    return table
+
+
+class TushareMarket(unittest.TestCase):
+    """The market vendor prices an A-share on the basis that was known on the as-of date."""
+
+    def _stock(self, fake, symbol="600519.SH", start="2024-06-03", end="2024-06-10"):
+        """The rendered stock table, with the fake client standing in for the network."""
+        with mock.patch.object(tushare_market, "_client", return_value=fake):
+            return tushare_market.get_tushare_stock(symbol, start, end)
+
+    def test_the_price_is_adjusted_with_the_factor_known_on_the_as_of_date(self):
+        """A price is adjusted by the factor in force on the as-of date, not today's factor."""
+        # A dividend on 2024-06-10 takes the raw price from 100 to 80 and lifts the
+        # factor from 1.0 to 1.25. A later dividend, on 2024-07-01, lifts it to 1.5 --
+        # but that one was not known on the as-of date.
+        fake = _FakeMarket(
+            daily=[_bar("20240603", 100.0), _bar("20240610", 80.0)],
+            factors=[_factor("20240603", 1.0), _factor("20240610", 1.25), _factor("20240701", 1.5)],
+        )
+        table = _table(self._stock(fake))
+        # On the as-of date the factor in force is the base, so the price is the
+        # traded price: 80.0. With today's factor (1.5) it would be 66.67.
+        self.assertEqual(table["2024-06-10"]["Close"], "80.0")
+        # And the day before the ex-dividend date is on that same basis.
+        self.assertEqual(table["2024-06-03"]["Close"], "80.0")
+
+    def test_a_factor_published_after_the_as_of_date_is_not_used(self):
+        """The as-of filter must not pick up a factor that was published later."""
+        fake = _FakeMarket(
+            daily=[_bar("20240603", 100.0), _bar("20240610", 80.0)],
+            factors=[_factor("20240603", 1.0), _factor("20240610", 1.25), _factor("20240620", 1.5)],
+        )
+        table = _table(self._stock(fake))
+        # The factor of 2024-06-20 is ignored: with it as the base the price would
+        # be 66.67 instead of the traded 80.0.
+        self.assertEqual(table["2024-06-10"]["Close"], "80.0")
+        # And it is not even asked for.
+        asked = [params for name, params, _ in fake.calls if name == "adj_factor"]
+        self.assertEqual(asked[0]["end_date"], "20240610")
+
+    def test_both_sides_of_an_ex_dividend_date_use_one_adjustment_basis(self):
+        """A factor change between two trading days must not split the series."""
+        fake = _FakeMarket(
+            daily=[_bar("20240603", 100.0), _bar("20240610", 80.0)],
+            factors=[_factor("20240603", 1.0), _factor("20240610", 1.25)],
+        )
+        table = _table(self._stock(fake))
+        # The dividend took a fifth off the raw price; on one basis the series does
+        # not show the drop.
+        self.assertEqual(table["2024-06-03"]["Close"], "80.0")
+        self.assertEqual(table["2024-06-10"]["Close"], "80.0")
+
+    def test_an_as_of_date_in_the_future_is_clamped_to_today(self):
+        """Asking for tomorrow must not fetch tomorrow's factor."""
+        today = date.today()
+        tomorrow = today + timedelta(days=1)
+        fake = _FakeMarket(
+            daily=[_bar(today.strftime("%Y%m%d"), 100.0)],
+            factors=[_factor(today.strftime("%Y%m%d"), 1.0), _factor(tomorrow.strftime("%Y%m%d"), 1.5)],
+        )
+        table = _table(self._stock(fake, start=today.isoformat(), end=tomorrow.isoformat()))
+        # Tomorrow's factor is not in force today: the price is the traded one.
+        self.assertEqual(table[today.isoformat()]["Close"], "100.0")
+        for _, params, _ in fake.calls:
+            self.assertEqual(params["end_date"], today.strftime("%Y%m%d"))
+
+    def test_a_symbol_tushare_does_not_know_has_no_rows(self):
+        """Empty result -> NoMarketDataError, not an empty string."""
+        fake = _FakeMarket(daily=[], factors=[])
+        with self.assertRaises(NoMarketDataError):
+            self._stock(fake, symbol="999999.SH")
+
+    def test_the_volume_is_reported_in_shares(self):
+        """Tushare's vol is in 手; the column the analyst reads next to Yahoo's is in shares."""
+        fake = _FakeMarket(daily=[_bar("20240603", 100.0, vol=23211.21)],
+                           factors=[_factor("20240603", 1.0)])
+        table = _table(self._stock(fake))
+        self.assertEqual(table["2024-06-03"]["Volume"], "2321121")
+
+    def test_the_table_names_the_units_and_the_record_count(self):
+        """The analyst reads the Tushare and Yahoo columns side by side: the units are said."""
+        fake = _FakeMarket(daily=[_bar("20240603", 100.0)], factors=[_factor("20240603", 1.0)])
+        text = self._stock(fake)
+        self.assertIn("# Total records: 1", text)
+        self.assertIn("shares", text)
+        self.assertIn("CNY", text)
+
+    def test_the_request_uses_the_tushare_spelling_of_the_symbol(self):
+        fake = _FakeMarket(daily=[_bar("20240603", 100.0)], factors=[_factor("20240603", 1.0)])
+        self._stock(fake, symbol="600519.sh")
+        for _, params, _ in fake.calls:
+            self.assertEqual(params["ts_code"], "600519.SH")
+
+    def test_a_frame_whose_last_row_is_far_behind_the_as_of_date_is_refused(self):
+        """A stale price is believed; an empty answer becomes the engine's no-data signal."""
+        fake = _FakeMarket(daily=[_bar("20240501", 100.0)], factors=[_factor("20240501", 1.0)])
+        with self.assertRaises(NoMarketDataError) as caught:
+            self._stock(fake, start="2024-05-01", end="2024-06-10")
+        self.assertIn("stale", str(caught.exception))
+
+    def test_the_chinese_new_year_gap_is_not_stale(self):
+        """Eleven calendar days between two trading days is a holiday, not a stale frame."""
+        fake = _FakeMarket(daily=[_bar("20240208", 100.0)], factors=[_factor("20240208", 1.0)])
+        text = self._stock(fake, start="2024-02-08", end="2024-02-19")
+        self.assertIn("2024-02-08", text)
+
+
+class TushareIndicators(unittest.TestCase):
+    """The indicator vendor answers in the engine's shape, on the as-of prices."""
+
+    def _indicators(self, fake, indicator="close_10_ema", symbol="600519.SH",
+                    as_of="2024-06-10", look_back=30):
+        """The rendered indicator table, with the fake client standing in for the network."""
+        with mock.patch.object(tushare_market, "_client", return_value=fake):
+            return tushare_market.get_tushare_indicators(symbol, indicator, as_of, look_back)
+
+    def _flat_market(self):
+        """A market that never moved: 40 weekday bars of 100, all with the same factor."""
+        return _FakeMarket(daily=_weekday_bars(date(2024, 6, 10), 40),
+                           factors=_weekday_factors(date(2024, 6, 10), 40))
+
+    def test_an_indicator_the_engine_does_not_use_is_refused(self):
+        """The message names the same thirteen indicators the engine's own vendor names."""
+        with self.assertRaises(ValueError) as caught:
+            self._indicators(self._flat_market(), indicator="sma_50")
+        self.assertEqual(
+            str(caught.exception),
+            "Indicator sma_50 is not supported. Please choose from: "
+            "['close_50_sma', 'close_200_sma', 'close_10_ema', 'macd', 'macds', 'macdh', "
+            "'rsi', 'boll', 'boll_ub', 'boll_lb', 'atr', 'vwma', 'mfi']",
+        )
+
+    def test_the_output_has_the_shape_the_engine_expects(self):
+        """The analyst reads this answer in place of the Yahoo vendor's."""
+        text = self._indicators(self._flat_market())
+        self.assertIn("## close_10_ema values from 2024-05-11 to 2024-06-10:", text)
+        self.assertIn("2024-06-10: 100.0", text)
+
+    def test_a_day_the_market_was_closed_is_marked_as_such(self):
+        """A calendar day with no bar is not a missing value: it is not a trading day."""
+        text = self._indicators(self._flat_market())
+        self.assertIn("2024-06-09: N/A: Not a trading day (weekend or holiday)", text)
+
+    def test_the_output_carries_the_usage_guidance(self):
+        """The guidance reaches the analyst only through the last paragraph of the answer."""
+        text = self._indicators(self._flat_market())
+        self.assertIn(tushare_indicators.INDICATOR_DESCRIPTIONS["close_10_ema"], text)
+
+    def test_the_rsi_guidance_is_carried_over(self):
+        """The 70/30 thresholds the US run reads are in the A-share run too."""
+        text = self._indicators(self._flat_market(), indicator="rsi")
+        self.assertIn("70/30 thresholds", text)
+
+    def test_the_indicator_is_computed_on_the_adjusted_prices(self):
+        """The series the indicator sees is the one the as-of basis produces."""
+        # A flat raw price of 100 with a factor step on the as-of date: on the as-of
+        # basis the earlier prices are lower, so the average cannot be 100.
+        factors = _weekday_factors(date(2024, 6, 10), 40)
+        factors[-1] = _factor("20240610", 1.25)
+        fake = _FakeMarket(daily=_weekday_bars(date(2024, 6, 10), 40), factors=factors)
+        text = self._indicators(fake)
+        value = float(text.split("2024-06-10: ")[1].splitlines()[0])
+        self.assertLess(value, 100.0)
+
+    def test_a_long_average_is_computed_even_for_a_short_window(self):
+        """A 200-day SMA needs its own history; the window the caller asked for is not all of it."""
+        fake = _FakeMarket(daily=_weekday_bars(date(2024, 6, 10), 300),
+                           factors=_weekday_factors(date(2024, 6, 10), 300))
+        text = self._indicators(fake, indicator="close_200_sma")
+        self.assertEqual(text.split("2024-06-10: ")[1].splitlines()[0], "100.0")
+        # And the request carried the history the average needs.
+        asked = [params for name, params, _ in fake.calls if name == "daily"]
+        start = datetime.strptime(asked[0]["start_date"], "%Y%m%d").date()
+        self.assertGreaterEqual((date(2024, 6, 10) - start).days, 365)
 
 
 if __name__ == "__main__":
