@@ -16,7 +16,9 @@
 
 以下每条都适用于全部任务，不再逐任务重复：
 
-- **零新增 pip 依赖**。只用项目已有的 `requests`；**不装 `tushare` pip 包**（它只是 requests+pandas 的封装，且其内部重试/缓存会与本项目缓存层打架）。
+- **零新增 pip 依赖**。**不装 `tushare` pip 包**（它只是 requests+pandas 的封装，且其内部重试/缓存会与本项目缓存层打架）。
+  - Task 3 的客户端用 `requests`，照 `backend/deskapp/edgar.py` 的既有用法。注意 `requests` **不是** requirements.txt 里声明的依赖（声明的是 `httpx`，`requests` 经 yfinance 传递带入），所以别在别处再引入第二个 HTTP 库。
+  - 开发脚本（`backend/tools/tushare_probe.py`）可以用标准库 `urllib`——它零依赖，比 `requests` 更贴合"不新增依赖"的原意。
 - **不修改 `TradingAgents/` 下任何文件**。所有引擎接入通过运行时注册 `VENDOR_METHODS` 完成。
 - **不修改 `frontend/src/`**。变体下拉由 `/api/meta` 的 `variants` 通用映射自动渲染（`api.ts:45`）。
 - **不选 `tushare_cn` 变体时，现有 117 个 run 的行为逐字节不变**。
