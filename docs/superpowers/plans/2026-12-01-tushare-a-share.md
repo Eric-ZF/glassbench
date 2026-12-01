@@ -162,7 +162,7 @@ from deskapp import tushare_symbols
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: `ImportError: cannot import name 'tushare_symbols'`
 
 - [ ] **Step 3: 实现 `tushare_symbol()`**
@@ -189,7 +189,7 @@ def tushare_symbol(raw: str) -> str:
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 4 tests PASS
 
 - [ ] **Step 5: 提交**
@@ -284,7 +284,7 @@ git commit -m "Tushare vendor: normalize symbols to the ts_code spelling the API
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: `ImportError: cannot import name 'tushare_client'`
 
 - [ ] **Step 3: 实现 `TushareClient`**
@@ -305,7 +305,7 @@ Expected: `ImportError: cannot import name 'tushare_client'`
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 全部 PASS（含 Task 2 的 4 个）
 
 - [ ] **Step 5: 提交**
@@ -354,7 +354,7 @@ class TushareMarket(unittest.TestCase):
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: `ImportError: cannot import name 'tushare_market'`
 
 - [ ] **Step 3: 实现 `get_tushare_stock()`**
@@ -374,7 +374,7 @@ Expected: `ImportError: cannot import name 'tushare_market'`
 
 - [ ] **Step 5: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 全部 PASS
 
 - [ ] **Step 6: 提交**
@@ -428,7 +428,7 @@ class TushareStatements(unittest.TestCase):
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: `ImportError: cannot import name 'tushare_statements'`
 
 - [ ] **Step 3: 实现三个报表函数**
@@ -461,7 +461,7 @@ Expected: `ImportError: cannot import name 'tushare_statements'`
 
 - [ ] **Step 5: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 全部 PASS
 
 - [ ] **Step 6: 提交**
@@ -499,7 +499,7 @@ class TushareNews(unittest.TestCase):
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: `ImportError: cannot import name 'tushare_news'`
 
 - [ ] **Step 3: 实现 `get_tushare_news()`**
@@ -529,7 +529,7 @@ Expected: `ImportError: cannot import name 'tushare_news'`
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 全部 PASS
 
 - [ ] **Step 5: 提交**
@@ -593,7 +593,7 @@ class TushareWiring(unittest.TestCase):
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 失败（`VARIANTS` 里没有 `tushare_cn`，`KEY_ALLOWLIST` 里没有 `TUSHARE_TOKEN`）
 
 - [ ] **Step 3: 实现 `tushare_vendor.py`**
@@ -629,12 +629,12 @@ run selects them through the ``tushare_cn`` variant's ``tool_vendors``.
 
 - [ ] **Step 5: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: 全部 PASS
 
 - [ ] **Step 6: 跑一遍既有测试，确认没弄坏东西**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest discover -s tests -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest discover -s tests -v`
 Expected: 全部 PASS（尤其 `test_variants.py`、`test_runconfig.py`、`test_free_data.py`）
 
 - [ ] **Step 7: 提交**
@@ -670,7 +670,7 @@ class TushareEndToEnd(unittest.TestCase):
 
 - [ ] **Step 2: 运行测试确认通过**
 
-Run: `cd /projects/glassbench/backend && python3 -m unittest tests.test_tushare -v`
+Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: PASS
 
 - [ ] **Step 3: 手工端到端验证（需要真实网络与 token）**
