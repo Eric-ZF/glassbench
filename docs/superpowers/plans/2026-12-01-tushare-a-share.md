@@ -583,7 +583,11 @@ Expected: `ImportError: cannot import name 'tushare_news'`
 - **必须显式请求 `fields`**：`fields="ts_code,name,report_date,report_title,org_name,quarter,rating,max_price,min_price,eps,pe,roe,ev_ebitda,op_rt,op_pr,tp,np"`。不依赖默认集——P0 实测默认列集在探测当天变过（14 → 16 → 21 字段），与行数上限无关；且按响应里实际返回的 `fields` 读值
 - **一份研报多行**：同一份研报按预测报告期（`quarter`）分行（茅台 2027Q4/2026Q4 各一行）。**按研报聚合**再渲染，否则 68 行会被当成 68 份研报
 - **字段语义（doc_id=292 权威口径，别按名字猜）**：`op_rt`=预测营业收入、`op_pr`=预测营业利润、`tp`=预测利润总额、`np`=预测净利润，**这四个单位都是万元**；`eps`=预测每股收益（元）；`rating`=卖方评级（字符串，如"强烈推荐"）；`max_price`/`min_price`=预测最高/最低目标价（元，**常为 null**）；`op_pr` 也常为 null
-- **单位必须换算**：万元在茅台这种标的上是 8 位数（19406300 万元 = 1940.63 亿），小盘股是 6 位数 → 渲染时统一折算成**亿元**并写明，否则分析师会把它当脏数据
+- **单位必须换算**：万元在茅台这种标的上是 8 位数（19406300 万元 = 1940.63 亿），小盘股是 6 位数 →
+  渲染时统一折算并写明单位，否则分析师会把它当脏数据。
+  **预测金额（`op_rt`/`op_pr`/`tp`/`np`）按百万元计**（万元 ÷ 100），与 Task 5 的三大报表同量级；
+  **目标价（`max_price`/`min_price`）和 `eps` 保持元**（每股口径，Yahoo 路径的每股数字也是本币种元），
+  每列标注自己的单位
 - **必须带日期区间**：`report_rc` 不带 `start_date`/`end_date` 会撞条数上限；加上区间后 600519.SH 一个月是 68 行
 - **日期过滤**：请求参数用 `end_date = as_of`，并且对返回行再按 `report_date <= as_of` 过滤一次（`as_of` 经 `clamp_as_of` 处理）。请求参数里的 `end_date` 和过滤用的 `as_of` 是同一个日期，别混用
 - 输出表格：`Date | Org | Title | Rating | Target | EPS`，标题截断到 200 字符
