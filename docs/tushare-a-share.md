@@ -45,6 +45,26 @@ The US path is untouched. A ticker that is not `.SH` / `.SZ` / `.SS` runs the st
 framework (Yahoo, SEC EDGAR) exactly as before; the Tushare variant is only ever chosen
 for an A-share ticker.
 
+### 1.1 The verification snapshot
+
+The market analyst is an LLM that can confabulate exact numbers, so the engine hands it
+a deterministic snapshot — the latest OHLCV row on or before the analysis date, the
+common indicators, the recent closes — and tells it to treat that as the source of truth
+for any exact claim. The engine builds that snapshot itself, and the desk substitutes
+the data behind it:
+
+- On the A-share path the snapshot is built from **the same adjusted bars as the price
+  table** (see §5): the factor in force on the as-of date, no row after it. The analyst
+  cannot read a price in the snapshot that contradicts the price table.
+- The **engine renders** the snapshot, so the analyst sees one shape on both paths: the
+  same indicator set, the same tables, the same wording.
+- The substitution is **per run**, decided from the run's config. The desk runs two runs
+  at a time and compares them, so a global switch would leak one run's data into the
+  other. A run on any other path gets the engine's own snapshot, unchanged.
+- The helper the desk substitutes is a private name in the engine's clone. If a future
+  engine drops it, the desk keeps the engine's behaviour and says so in the log
+  (`deskapp.tushare_snapshot`), rather than breaking every run.
+
 ---
 
 ## 2. Setup: the token
@@ -295,6 +315,8 @@ Consequences:
   **refused as stale** rather than served — a suspended stock would otherwise be
   analysed as if it were trading. (Twenty days, not the engine's ten, because a
   Chinese New Year closure leaves eleven calendar days between two trading days.)
+- The **verification snapshot** the market analyst reads (§1.1) is built from those
+  same adjusted bars, on the same as-of cutoff.
 
 ---
 

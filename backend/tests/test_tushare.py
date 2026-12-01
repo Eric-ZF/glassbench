@@ -42,6 +42,7 @@ from unittest import mock
 
 import requests
 from fastapi import HTTPException
+import pandas as pd
 
 from deskapp import (
     tushare_client,
@@ -933,6 +934,223 @@ class TushareMarket(unittest.TestCase):
         with self.assertRaises(NoMarketDataError) as caught:
             self._stock(fake, start="2024-05-20", end="2024-06-10")
         self.assertIn("stale", str(caught.exception))
+
+
+def _yahoo_frame():
+    """A Yahoo-shaped OHLCV frame: the engine's own price loader, canned."""
+    return pd.DataFrame({
+        "Date": pd.to_datetime(["2024-06-06", "2024-06-07", "2024-06-10"]),
+        "Open": [10.0, 11.0, 12.0],
+        "High": [11.0, 12.0, 13.0],
+        "Low": [9.0, 10.0, 11.0],
+        "Close": [10.5, 11.5, 12.5],
+        "Volume": [1000, 2000, 3000],
+    })
+
+
+class TushareSnapshot(unittest.TestCase):
+    """The verification snapshot the market analyst reads, on the A-share path.
+
+    The engine builds that snapshot from a module-level helper and renders it
+    itself, so the analyst sees one shape on both paths. The desk substitutes the
+    helper for the runs whose prices come from Tushare; every other run keeps the
+    engine's own snapshot, byte for byte.
+    """
+
+    AS_OF = "2024-06-10"
+
+    def setUp(self):
+        from deskapp.runconfig import install_run_config
+
+        install_run_config()
+
+    def _tushare_config(self):
+        from deskapp.settings import engine_config
+
+        return engine_config(1, "deepseek-v4-pro", "deepseek-v4-flash", variant="tushare_cn")
+
+    def _stock_config(self):
+        from deskapp.settings import engine_config
+
+        return engine_config(1, "deepseek-v4-pro", "deepseek-v4-flash")
+
+    def _market(self, daily=None, factors=None):
+        """A Tushare market: a dividend on the as-of date, and a factor published after it."""
+        return _FakeMarket(
+            daily=daily if daily is not None else [_bar("20240603", 100.0), _bar("20240610", 80.0)],
+            factors=factors if factors is not None else [_factor("20240603", 1.0), _factor("20240610", 1.25),
+                                                         _factor("20240701", 1.5)],
+        )
+
+    def _snapshot(self, fake, config, symbol="600519.SH", as_of=None):
+        """The engine's snapshot for a run whose config is ``config``."""
+        from deskapp.runconfig import CURRENT_CONFIG
+        from deskapp.tushare_snapshot import install_snapshot_substitution
+        from tradingagents.dataflows.vendors.yahoo import snapshot as engine_snapshot
+
+        install_snapshot_substitution()
+        token = CURRENT_CONFIG.set(config)
+        try:
+            with mock.patch.object(tushare_market, "_client", return_value=fake), \
+                    mock.patch.object(engine_snapshot, "load_ohlcv",
+                                      side_effect=AssertionError("the engine's own price loader was called")):
+                return engine_snapshot.build_verified_market_snapshot(symbol, as_of or self.AS_OF)
+        finally:
+            CURRENT_CONFIG.reset(token)
+
+    def test_a_run_on_the_tushare_path_gets_a_snapshot_from_the_tushare_vendor(self):
+        """The snapshot on the A-share path is built from the Tushare vendor's bars."""
+        fake = self._market()
+        snapshot = self._snapshot(fake, self._tushare_config())
+
+        # The vendor's own interfaces answered, and the engine's own loader did not
+        # (the patch above raises if it is called).
+        self.assertEqual([name for name, _, _ in fake.calls], ["daily", "adj_factor"])
+        # And it is the engine's own rendering, so the analyst sees one shape.
+        self.assertIn("## Verified market data snapshot for 600519.SH", snapshot)
+        self.assertIn("- Latest trading row used: 2024-06-10", snapshot)
+        self.assertIn("### Verified technical indicators (latest row)", snapshot)
+        self.assertIn("### Recent verified closes (last 2 rows)", snapshot)
+
+    def test_the_as_of_day_price_in_the_snapshot_is_the_price_that_was_traded(self):
+        """The snapshot is on the as-of basis: the as-of day's price is the traded price."""
+        fake = self._market()
+        snapshot = self._snapshot(fake, self._tushare_config())
+
+        # The bar of 2024-06-10 was traded at 80.00, and the factor in force that day
+        # is the base, so the snapshot quotes 80.00. On the factor published later
+        # (1.5) it would quote 66.67.
+        self.assertIn("| Open | 80.00 |", snapshot)
+        self.assertIn("| High | 80.00 |", snapshot)
+        self.assertIn("| Low | 80.00 |", snapshot)
+        self.assertIn("| Close | 80.00 |", snapshot)
+        self.assertNotIn("66.67", snapshot)
+        # Volume is in shares, as it is in the price table.
+        self.assertIn("| Volume | 100000 |", snapshot)
+
+    def test_no_row_after_the_as_of_date_reaches_the_snapshot(self):
+        """The as-of cutoff holds: a bar dated after the analysis date is not in the snapshot."""
+        fake = self._market(
+            daily=[_bar("20240603", 100.0), _bar("20240610", 80.0), _bar("20240620", 90.0)],
+            factors=[_factor("20240603", 1.0), _factor("20240610", 1.25), _factor("20240620", 1.4)],
+        )
+        snapshot = self._snapshot(fake, self._tushare_config())
+
+        self.assertNotIn("2024-06-20", snapshot)
+        self.assertNotIn("90.00", snapshot)
+        self.assertIn("- Latest trading row used: 2024-06-10", snapshot)
+        # And the vendor was asked for the window that ends on the as-of date.
+        for _, params, _ in fake.calls:
+            self.assertEqual(params["end_date"], "20240610")
+
+    def test_a_run_on_another_path_gets_the_engine_own_snapshot(self):
+        """A run that is not on the A-share path gets the engine's own snapshot, untouched."""
+        from deskapp.runconfig import CURRENT_CONFIG
+        from deskapp.tushare_snapshot import install_snapshot_substitution
+        from tradingagents.dataflows.vendors.yahoo import snapshot as engine_snapshot
+
+        install_snapshot_substitution()
+        fake = self._market()
+        token = CURRENT_CONFIG.set(self._stock_config())
+        try:
+            with mock.patch.object(engine_snapshot, "load_ohlcv", return_value=_yahoo_frame()):
+                actual = engine_snapshot.build_verified_market_snapshot("AAPL", self.AS_OF)
+                # The engine's own helper, without the desk's substitution on top.
+                own = getattr(engine_snapshot._verified_rows, "__wrapped__", engine_snapshot._verified_rows)
+                with mock.patch.object(engine_snapshot, "_verified_rows", own):
+                    expected = engine_snapshot.build_verified_market_snapshot("AAPL", self.AS_OF)
+        finally:
+            CURRENT_CONFIG.reset(token)
+
+        self.assertEqual(actual, expected)
+        self.assertIn("| Close | 12.50 |", actual)
+        # The Tushare vendor was not asked at all.
+        self.assertEqual(fake.calls, [])
+
+    def test_the_substitution_degrades_when_the_engine_helper_is_gone(self):
+        """The desk keeps the engine's behaviour when the engine no longer has the helper."""
+        from deskapp.tushare_snapshot import install_snapshot_substitution
+        from tradingagents.dataflows.vendors.yahoo import snapshot as engine_snapshot
+
+        original = engine_snapshot._verified_rows
+        del engine_snapshot._verified_rows
+        try:
+            with self.assertLogs("deskapp.tushare_snapshot", level="WARNING") as logs:
+                self.assertFalse(install_snapshot_substitution())
+            # Nothing was substituted, so the engine's own behaviour stands.
+            self.assertIsNone(getattr(engine_snapshot, "_verified_rows", None))
+            self.assertTrue(any("_verified_rows" in line for line in logs.output))
+        finally:
+            engine_snapshot._verified_rows = original
+
+    def test_two_runs_at_once_do_not_affect_each_other(self):
+        """The desk runs two at a time; one run's snapshot must not reach the other."""
+        import threading
+
+        from deskapp.runconfig import CURRENT_CONFIG
+        from deskapp.tushare_snapshot import install_snapshot_substitution
+        from tradingagents.dataflows.vendors.yahoo import snapshot as engine_snapshot
+
+        install_snapshot_substitution()
+        fake = self._market()
+        results, failures, barrier = {}, [], threading.Barrier(2)
+
+        def run(name, config, symbol):
+            token = CURRENT_CONFIG.set(config)
+            try:
+                barrier.wait(timeout=10)  # both runs are configured at the same time
+                results[name] = engine_snapshot.build_verified_market_snapshot(symbol, self.AS_OF)
+            except Exception as exc:  # noqa: BLE001 — a thread's failure must fail the test
+                failures.append(exc)
+            finally:
+                CURRENT_CONFIG.reset(token)
+
+        threads = [
+            threading.Thread(target=run, args=("tushare", self._tushare_config(), "600519.SH")),
+            threading.Thread(target=run, args=("stock", self._stock_config(), "AAPL")),
+        ]
+        with mock.patch.object(tushare_market, "_client", return_value=fake), \
+                mock.patch.object(engine_snapshot, "load_ohlcv", return_value=_yahoo_frame()):
+            [t.start() for t in threads]
+            [t.join(timeout=30) for t in threads]
+
+        self.assertEqual(failures, [])
+        self.assertIn("| Close | 80.00 |", results["tushare"])
+        self.assertNotIn("| Close | 12.50 |", results["tushare"])
+        self.assertIn("| Close | 12.50 |", results["stock"])
+        self.assertNotIn("| Close | 80.00 |", results["stock"])
+        # Only the A-share run asked the Tushare vendor.
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_the_market_analyst_tool_answers_with_the_tushare_snapshot(self):
+        """The tool the analyst calls answers with the Tushare snapshot."""
+        from deskapp.runconfig import CURRENT_CONFIG
+        from deskapp.tushare_snapshot import install_snapshot_substitution
+        from tradingagents.agents.tools import get_verified_market_snapshot
+        from tradingagents.dataflows.vendors.yahoo import snapshot as engine_snapshot
+
+        install_snapshot_substitution()
+        fake = self._market()
+        token = CURRENT_CONFIG.set(self._tushare_config())
+        try:
+            with mock.patch.object(tushare_market, "_client", return_value=fake), \
+                    mock.patch.object(engine_snapshot, "load_ohlcv",
+                                      side_effect=AssertionError("the engine's own price loader was called")):
+                answer = get_verified_market_snapshot.func(
+                    symbol="600519.SH", curr_date=self.AS_OF, look_back_days=30, trade_date=self.AS_OF)
+        finally:
+            CURRENT_CONFIG.reset(token)
+
+        self.assertIn("| Close | 80.00 |", answer)
+        self.assertEqual([name for name, _, _ in fake.calls], ["daily", "adj_factor"])
+
+    def test_the_vendor_registration_installs_the_snapshot_substitution(self):
+        """The desk installs the substitution where it installs the vendor: before any run."""
+        from deskapp.tushare_vendor import install_tushare_vendor
+        from tradingagents.dataflows.vendors.yahoo import snapshot as engine_snapshot
+
+        install_tushare_vendor()
+        self.assertTrue(getattr(engine_snapshot._verified_rows, "_desk_tushare_snapshot", False))
 
 
 class TushareIndicators(unittest.TestCase):

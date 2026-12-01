@@ -128,6 +128,24 @@ def get_tushare_indicators(
     )
 
 
+def get_tushare_snapshot_rows(symbol: Annotated[str, "ticker symbol of the company"],
+                              as_of_date: Annotated[str, "the current trading date you are trading on, YYYY-mm-dd"]) -> pd.DataFrame:
+    """The rows the engine's verification snapshot is built from, on the as-of basis.
+
+    The same window, adjustment and cutoff as the price table: the factor in force
+    on the as-of date, and no row after it. The history is the one the longest
+    indicator needs (see ``INDICATOR_HISTORY_DAYS``), because the snapshot quotes a
+    200-day average and a shorter window would leave it empty.
+    """
+    ts_code = tushare_symbol(symbol)
+    as_of = _parse_date(clamp_as_of(as_of_date))
+    before = as_of - timedelta(days=INDICATOR_HISTORY_DAYS)
+    daily_rows, factor_rows = _fetch_window(ts_code, before, as_of)
+    frame = _adjusted_frame(daily_rows, factor_rows, as_of, symbol, ts_code)
+    _assert_not_stale(frame, as_of, symbol, ts_code)
+    return frame
+
+
 def _client() -> TushareClient:
     """The client every call in this module goes through.
 

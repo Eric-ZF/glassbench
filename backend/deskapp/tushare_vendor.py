@@ -3,6 +3,10 @@
 The TradingAgents clone is never edited (see deskapp/variants.py). This module
 registers the Tushare implementations into the engine's VENDOR_METHODS, and a
 run selects them through the ``tushare_cn`` variant's ``tool_vendors``.
+
+The verification snapshot is not one of the router's methods: the engine's
+market-analyst tool calls the snapshot builder directly, so the desk substitutes
+the engine's own data helper instead (see deskapp/tushare_snapshot.py).
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from typing import Callable
 
 from .tushare_market import get_tushare_indicators, get_tushare_stock
 from .tushare_news import get_tushare_global_news, get_tushare_news
+from .tushare_snapshot import install_snapshot_substitution
 from .tushare_statements import (
     get_tushare_balance_sheet,
     get_tushare_cashflow,
@@ -48,4 +53,9 @@ def install_tushare_vendor() -> int:
 
     for method, fn in TUSHARE_METHODS.items():
         interface.VENDOR_METHODS.setdefault(method, {})["tushare"] = fn
+    # The market analyst's verification snapshot is built by the engine itself, not
+    # routed through the table above, so the desk substitutes the engine's data
+    # helper for it. It is installed here, with the vendor, so it is in place
+    # before any run can start.
+    install_snapshot_substitution()
     return len(TUSHARE_METHODS)
