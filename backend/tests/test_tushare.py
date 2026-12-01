@@ -736,7 +736,8 @@ def _daily_basic_row(trade_date, **values):
 def _statement_line(text, period_end):
     """The line of a statement table that belongs to one report period."""
     for line in text.splitlines():
-        if line.startswith(period_end + ","):
+        # The row's first cell is the period end, followed by the span it covers.
+        if line.split(",")[0].split(" (")[0] == period_end:
             return line
     raise AssertionError(f"no line for the report period {period_end} in:\n{text}")
 
@@ -841,6 +842,39 @@ class TushareStatements(unittest.TestCase):
         ])
         self.assertIn("year-to-date cumulative", self._income(fake))
 
+    def test_each_row_states_the_span_its_figures_cover(self):
+        """The span of a row is never left to be inferred, as in the US path.
+
+        A report period ends in the month of the year it covers to date, so the
+        four report periods cover three, six, nine and twelve months. Without
+        this, a reader cannot tell a quarter's figures from a year's.
+        """
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=1_000_000_000.0),
+            _report_row("20240630", "20240813", revenue=1_000_000_000.0),
+            _report_row("20240930", "20241030", revenue=1_000_000_000.0),
+            _report_row("20231231", "20250403", revenue=1_000_000_000.0),
+        ])
+        text = self._income(fake, as_of="2025-05-31")
+        self.assertIn("2024-03-31 (3 months)", text)
+        self.assertIn("2024-06-30 (6 months)", text)
+        self.assertIn("2024-09-30 (9 months)", text)
+        self.assertIn("2023-12-31 (12 months)", text)
+
+    def test_the_header_does_not_call_the_figures_quarterly(self):
+        """The frequency names the report periods; the figures are cumulative.
+
+        The figures are year-to-date, so a bare "(quarterly)" beside them would
+        claim a span the numbers do not cover.
+        """
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        text = self._income(fake)
+        self.assertIn("(quarterly report periods", text)
+        self.assertNotIn("(quarterly)", text)
+        self.assertIn("year-to-date cumulative", text)
+
     def test_the_table_shows_five_report_periods(self):
         """The Yahoo path shows about five quarters; this path must be on the same scale."""
         fake = _FakeStatements(income=[
@@ -878,6 +912,39 @@ class TushareStatements(unittest.TestCase):
             asked["income"],
             "ts_code,ann_date,end_date,revenue,operate_profit,total_profit,n_income,n_income_attr_p",
         )
+
+    def test_the_balance_sheet_and_the_cash_flow_ask_for_their_own_columns(self):
+        """Each interface's field list is its contract, so its spelling is pinned here too."""
+        fake = _FakeStatements(
+            balancesheet=[_report_row("20240331", "20240430", total_assets=304_738_184_929.86)],
+            cashflow=[_report_row("20240331", "20240430", n_cashflow_act=38_196_802_155.27)],
+        )
+        with mock.patch.object(tushare_statements, "_client", return_value=fake):
+            tushare_statements.get_tushare_balance_sheet("600519.SH", "quarterly", "2024-06-10")
+            tushare_statements.get_tushare_cashflow("600519.SH", "quarterly", "2024-06-10")
+        asked = {name: fields for name, _, fields in fake.calls}
+        self.assertEqual(
+            asked["balancesheet"],
+            "ts_code,ann_date,end_date,total_assets,total_liab,total_hldr_eqy_exc_min_int,money_cap",
+        )
+        self.assertEqual(
+            asked["cashflow"],
+            "ts_code,ann_date,end_date,n_cashflow_act,n_cashflow_inv_act,n_cash_flows_fnc_act,c_fr_sale_sg",
+        )
+
+    def test_an_unknown_symbol_costs_at_most_three_calls(self):
+        """The search stops after three empty answers instead of asking for every period.
+
+        A call takes about 1.5 seconds, so walking all the candidate periods
+        would cost an unknown symbol about twenty seconds per statement.
+        """
+        fake = _FakeStatements(income=[])
+        with self.assertRaises(NoMarketDataError):
+            self._income(fake, symbol="999999.SH")
+        asked = [name for name, _, _ in fake.calls]
+        self.assertTrue(asked, "the symbol was asked about at all")
+        for name in set(asked):
+            self.assertLessEqual(asked.count(name), 3, f"{name} was asked too often")
 
     def test_the_request_carries_the_tushare_spelling_of_the_symbol(self):
         fake = _FakeStatements(income=[
@@ -1014,6 +1081,38 @@ class TushareFundamentals(unittest.TestCase):
         fake = _FakeStatements()
         with self.assertRaises(NoMarketDataError):
             self._fundamentals(fake, symbol="999999.SH")
+
+    def test_an_unknown_symbol_costs_at_most_three_calls_per_interface(self):
+        """The search for the reported figures stops after three empty answers.
+
+        The market snapshot is one call; the reported search would otherwise ask
+        for every candidate period, at about 1.5 seconds a call.
+        """
+        fake = _FakeStatements()
+        with self.assertRaises(NoMarketDataError):
+            self._fundamentals(fake, symbol="999999.SH")
+        asked = [name for name, _, _ in fake.calls]
+        self.assertTrue(asked, "the symbol was asked about at all")
+        for name in set(asked):
+            self.assertLessEqual(asked.count(name), 3, f"{name} was asked too often")
+
+    def test_the_request_asks_for_the_columns_the_vendor_reads(self):
+        """The field lists are the requests' contract, so their spelling is pinned here."""
+        fake = _FakeStatements(
+            daily_basic=[_daily_basic_row("20240610", pe_ttm=20.0949)],
+            fina_indicator=[_report_row("20240331", "20240430", roe=30.41)],
+        )
+        self._fundamentals(fake)
+        asked = {name: fields for name, _, fields in fake.calls}
+        self.assertEqual(
+            asked["daily_basic"],
+            "ts_code,trade_date,pe_ttm,pb,ps_ttm,total_share,total_mv,circ_mv,turnover_rate,dv_ttm",
+        )
+        self.assertEqual(
+            asked["fina_indicator"],
+            "ts_code,ann_date,end_date,roe,roe_dt,grossprofit_margin,netprofit_margin,"
+            "debt_to_assets,current_ratio,quick_ratio,eps,bps,ocfps",
+        )
 
 
 if __name__ == "__main__":

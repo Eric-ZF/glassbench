@@ -8,23 +8,26 @@ Two rules carry the point-in-time correctness of this vendor:
   Every report row is therefore filtered on ``ann_date <= as_of_date``, and every
   figure printed carries the date it was announced, so a reader can judge the
   vintage of each number instead of trusting the period it belongs to.
-* **The values are the corrected ones, and that cannot be undone.** Tushare holds
-  one row per report period, the version marked ``update_flag="1"``, and the
-  figures as first published are not exposed at all. A run dated in the past
-  therefore reads the restated values under the original announcement date, and
-  the table says so rather than pretending the two are the same thing.
+* **The figures are the values Tushare holds now, and the first published
+  values are not exposed.** Every ``income`` row the probe sampled carried
+  ``update_flag="1"`` -- the corrected version -- but the probe sampled that
+  flag on ``income`` only, and one row per report period is not a property of
+  the statements: ``cashflow`` answered one period with two identical rows. So
+  the rows are deduplicated before rendering, and a run dated in the past reads
+  the values Tushare holds under the original announcement date.
 
 One interface difference matters to a reader who compares the two markets: a US
 10-Q covers three months, while Tushare's statement figures are **year-to-date
-cumulative** for every period. The table says so in its header, so an A-share
-quarter is not read as a US quarter.
+cumulative** for every period. Each row names the span it covers, so an
+A-share quarter is not read as a US quarter.
 
 The date parameters are not the same on every interface, which was measured
 rather than recalled (see ``docs/tushare-field-map.md``): on the three
 statements ``start_date``/``end_date`` bound the **announcement** date, while on
-``fina_indicator`` they bound the **report period**. The report period is asked
-for by name (``period``) on all of them, so no window can be read as the wrong
-kind of date, and the announcement date is checked on the rows that come back.
+``fina_indicator`` they bound the **report period**. Every interface here is
+asked for the report period by name (``period``) and the announcement date is
+checked on the rows that come back, which is the shape the field map records
+as the working one.
 """
 
 from __future__ import annotations
@@ -45,10 +48,10 @@ REPORT_PERIODS = 5
 # the as-of date.
 CANDIDATE_YEARS = 6
 
-# How many consecutive empty answers end the search. A company that has
-# announced nothing for three consecutive report periods has stopped reporting
-# (or is not in Tushare at all), so the search stops there instead of spending
-# twenty calls on an empty answer.
+# How many consecutive empty answers end the search. Three empty answers in a
+# row mean the search is not finding anything, so it stops there instead of
+# asking for every candidate period: a call takes about 1.5 seconds, and an
+# unknown symbol would otherwise cost the whole walk.
 EMPTY_ANSWERS = 3
 
 # The market snapshot is fetched as one window ending on the as-of date, not one
@@ -260,7 +263,8 @@ def _render_statement(
 ) -> str:
     """The table the analyst reads: one row per report period, with its announcement date."""
     header = (
-        f"# {spec['title']} for {ts_code} ({freq}), CNY in millions unless the row says otherwise\n"
+        f"# {spec['title']} for {ts_code} ({freq} report periods, each row stating the "
+        f"span it covers),\n# CNY in millions unless the row says otherwise\n"
         f"# Tushare {spec['api_name']} announced on or before {as_of.isoformat()}, "
         f"at the values Tushare holds for those reports\n"
         f"# Amounts are year-to-date cumulative, not single-quarter; Tushare serves each "
@@ -271,13 +275,25 @@ def _render_statement(
     )
     lines = [header_row]
     for row in rows:
+        end = _end_date(row)
         cells = [
-            _end_date(row).isoformat(),
+            f"{end.isoformat()}{_span(end)}",
             _ann_date(row).isoformat(),
             *(_amount(row.get(name)) for name, _ in spec["columns"]),
         ]
         lines.append(",".join(cells))
     return header + "\n".join(lines) + "\n"
+
+
+def _span(end: date) -> str:
+    """The span a report period covers, named the way the US path names it.
+
+    A report period ends in the month of the year it covers to date, so a report
+    ending 03-31 covers three months and one ending 12-31 covers twelve. The US
+    path writes the same span beside the period end (" (3 months)"), so a reader
+    never has to infer what a column's figures cover.
+    """
+    return f" ({end.month} months)"
 
 
 def _market_snapshot(client: TushareClient, ts_code: str, as_of: date) -> dict | None:
@@ -345,13 +361,14 @@ def _render_fundamentals(
         )
     else:
         announced = _ann_date(reported).isoformat()
-        period = _end_date(reported).isoformat()
+        period = _end_date(reported)
         header.append(
-            f"# Reported fundamentals: report period {period}, announced {announced}, "
-            f"Tushare fina_indicator"
+            f"# Reported fundamentals: report period {period.isoformat()}{_span(period)}, "
+            f"announced {announced}, Tushare fina_indicator"
         )
         header.append(
-            "# The reported figures are Tushare's current, corrected version of that report."
+            "# The reported figures are the values Tushare holds for that report; the\n"
+            "# interface does not report whether a figure was later corrected."
         )
         fields.extend(_reported_fields(reported, announced))
     header.append("# Money is in the main currency unit (CNY).")
