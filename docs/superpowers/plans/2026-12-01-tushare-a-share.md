@@ -372,7 +372,20 @@ Expected: `ImportError: cannot import name 'tushare_market'`
 - 无行 → `raise NoMarketDataError(symbol, ts_code, "tushare daily returned no rows")`
 - **单位必须换算并标注**：Tushare 的 `vol` 是**手**（×100 得股）、`amount` 是**千元**（×1000 得元）。
   Yahoo 路径给的是股和元——不同 provider 给同名列不同单位，分析师会直接混着看。输出成**股**和**元**，并标注单位
-- 返回 Markdown 表格字符串，列：`Date | Open | High | Low | Close | Volume | Amount`，按日期升序
+- **陈旧数据检查**（照 yahoo 路径的 `_assert_ohlcv_not_stale`）：最后一行的日期离 as-of 超过阈值就抛
+  `NoMarketDataError`（"有行但很旧"比"没行"更危险——空结果会被引擎转成 no-data 哨兵，旧价格会被分析师当真）
+  ⚠️ **阈值要比引擎的 10 天宽**：A 股长假会让两个交易日之间相隔最多 **11 个自然日**
+  （例如 2024-02-08 → 02-19 的春节），引擎的 10 天（`vendors/yahoo/ohlcv.py:18`，"足够跨过长假期周末"）
+  是按美股假期定的。**用 20 个自然日**，并在代码里写明理由。停牌股（数月没数据）仍会被正确判为陈旧
+- **输出格式与 yahoo 版一致**（分析师读的是同一份结构）：
+  ```
+  # Stock data for {ts_code} from {start_date} to {end_date}
+  # Total records: {n}
+
+  {CSV:Date,Open,High,Low,Close,Volume}
+  ```
+  数值四舍五入到 2 位小数（照 yahoo 版）。CSV 的列名与 yahoo 版对齐（`Open`/`High`/`Low`/`Close`/`Volume`），
+  日期按升序
 
 - [ ] **Step 4: 实现 `get_tushare_indicators()`**
 
