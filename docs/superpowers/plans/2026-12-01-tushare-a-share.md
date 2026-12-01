@@ -293,6 +293,8 @@ Expected: `ImportError: cannot import name 'tushare_client'`
 
 - 从 `tradingagents.dataflows.errors` 导入三个错误类型（该模块无副作用，可直接 import）
 - 实现 `clamp_as_of(date_str)`：`YYYY-MM-DD` 原样返回；`None` → 今天；**在未来的日期 → 今天**（Task 4 与 Task 5 都调它，不要各写一份）
+- **空白标的前置拦截**：`ts_code` 为空或纯空白时**直接抛 `NoMarketDataError`**，不要把它发给 API
+  （`tushare_symbol("   ")` 会返回 `"   "`，见 Task 2 的评审记录）
 - `_post(api_name, params, fields="") -> dict`：用 `requests.post(TUSHARE_API, json={...}, timeout=30)`，body 里带 `{"api_name":..., "token":..., "params":..., "fields":fields}`
 - `call(api_name, params, fields="")`：走缓存 → `_post` → 按 `code` 分派。**`fields` 必须一路传下去**（`_post`、缓存键都要带）
 - 缓存：`<cache_dir>/<api_name>-<md5(params+fields)>.json`，存 `{"fields":..., "items":[...]}`；`cache_dir` 为 None 时不缓存。**缓存键必须包含 `fields`**——同一组 params 用不同字段集请求，返回的列不同，共用缓存键会串数据
