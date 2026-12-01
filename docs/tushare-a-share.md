@@ -1,0 +1,295 @@
+# Running A-shares through Glassbench (Tushare)
+
+How to put an A-share through the desk with Tushare as its data vendor, what the
+numbers in such a run actually mean, and what the path does not cover.
+
+Every measured claim here comes from [`tushare-field-map.md`](tushare-field-map.md),
+which was written from probes against the live API on 2026-12-01; the raw probe
+output is in [`tushare-probe/`](tushare-probe/). **Where this page and the field map
+disagree, the field map is right.**
+
+The code: `backend/deskapp/tushare_vendor.py` (the registration),
+`tushare_client.py` (the API client), `tushare_market.py` / `tushare_statements.py` /
+`tushare_news.py` (the vendors), `backend/deskapp/variants.py` (the variant),
+`backend/deskapp/api.py` (how a run is routed), `backend/deskapp/settings.py` (the
+run's engine config).
+
+---
+
+## 1. What the A-share path is
+
+A run on an A-share ticker is served by a **Tushare vendor** instead of the engine's
+US ones. The run carries the variant `tushare_cn` (shown as **"Tushare A 股"** in the
+UI), and that variant names the vendor key `tushare` for eight of the engine's tool
+methods:
+
+| Engine tool | On the A-share path | Tushare interface |
+|---|---|---|
+| `get_stock_data` | daily bars, adjusted on the as-of basis | `daily`, `adj_factor` |
+| `get_indicators` | the engine's thirteen indicators, on those bars | `daily`, `adj_factor` |
+| `get_fundamentals` | market snapshot of the last trading day + the latest report | `daily_basic`, `fina_indicator` |
+| `get_balance_sheet` / `get_cashflow` / `get_income_statement` | the statements, as announced | `balancesheet`, `cashflow`, `income` |
+| `get_news` | broker research reports about the ticker + market headlines | `report_rc`, `major_news` |
+| `get_global_news` | the market headlines of the last few days | `major_news` |
+
+Three tools are **not** routed to Tushare and keep their default vendor, because
+Tushare has no equivalent for them:
+
+| Engine tool | Stays on | What that means for an A-share run |
+|---|---|---|
+| `get_macro_indicators` | FRED | US macro series (CPI, 10y Treasury, VIX). Not Chinese macro. |
+| `get_prediction_markets` | Polymarket | market-implied odds for US-centric topics. |
+| `get_insider_transactions` | Yahoo | Yahoo has no A-share insider filings; the answer says so. |
+
+The US path is untouched. A ticker that is not `.SH` / `.SZ` runs the stock framework
+(Yahoo, SEC EDGAR) exactly as before; the Tushare variant is only ever chosen for an
+A-share ticker.
+
+---
+
+## 2. Setup: the token
+
+1. **Get a token.** Register at <https://tushare.pro> and copy the token from your
+   account's token page. The token is a single string, e.g. `a1b2c3...`.
+2. **Put it in `.env`** at the repository root:
+
+   ```
+   TUSHARE_TOKEN=a1b2c3...
+   ```
+
+   Only the allowlisted keys are read from that file, and `TUSHARE_TOKEN` is one of
+   them (`backend/deskapp/settings.py`, `KEY_ALLOWLIST`; `backend/deskapp/keys.py`).
+3. **Restart Glassbench.** The keys are read once, at startup:
+
+   ```
+   ! systemctl restart glassbench.service
+   ```
+
+4. **Check it loaded.** The Settings page lists every key with `loaded · N chars` or
+   `not set`; `TUSHARE_TOKEN` is in that table. The value never reaches the browser
+   and never reaches a log: the client scrubs the token out of every message it
+   raises, including the ones the server echoes back.
+
+**The account needs access to the interfaces this path calls**: `daily`, `adj_factor`,
+`daily_basic`, `income`, `balancesheet`, `cashflow`, `fina_indicator`, `report_rc`,
+`major_news`. If one is missing, the API answers `40203` and the run's data call
+fails loudly (see §7) rather than returning an empty answer. The points/permission
+table is <https://tushare.pro/document/1?doc_id=290>; the per-interface quota is
+<https://tushare.pro/document/1?doc_id=108>.
+
+---
+
+## 3. Starting a run
+
+In **New run**:
+
+- **Tickers**: `600519.SH` (Shanghai) or `000001.SZ` (Shenzhen).
+- **Analysis date**: the trade date of the run. It becomes the as-of date for every
+  vendor call — the prices, the announcement filter and the adjustment basis all
+  hang off it.
+- **Provider / models**: anything. The provider decides which model reads the data;
+  it does not change where the data comes from. (MiniMax (CN) with `MiniMax-M3` is the
+  natural pairing for a China-hosted run.)
+- **Analysts**: any subset. All of them run on the Tushare path.
+
+**There is no variant picker in the dialog.** The ticker decides: a ticker ending in
+`.SH` or `.SZ` is routed to `tushare_cn`, and anything else to the stock framework
+(`backend/deskapp/api.py`, `_run_variant`).
+
+So the suffix is not decoration — it is the switch:
+
+| Typed in New run | Path taken |
+|---|---|
+| `600519.SH` | A-share path (Tushare) |
+| `000001.SZ` | A-share path (Tushare) |
+| `600519` (bare code) | **stock framework** — a bare code is not exchange-qualified, and Tushare cannot infer the exchange from it either |
+| `NVDA` | stock framework (Yahoo / SEC EDGAR) |
+
+**How to confirm a run took the A-share path.** The run's record carries the variant:
+the Database page shows it as *Tushare A 股*, and `/api/runs/<id>/events` carries
+`"variant": "tushare_cn"` in the `run.queued` event. In the run's own reports the
+Tushare tables are unmistakable — the price table's header
+(`# Prices in CNY, adjusted with the factor in force on <date>`), the fundamentals
+header (`# Company Fundamentals for 600519.SH`) and the news header
+(`## 600519.SH News, from ... to ...`).
+
+---
+
+## 4. What the numbers mean
+
+This is the part to read before you quote a figure out of an A-share run.
+
+### 4.1 The statements hold the *corrected* version of a report, not the version as published
+
+Every `income` row the probe sampled carried `update_flag = "1"`: Tushare holds the
+**corrected** figure. (`balancesheet` and `cashflow` expose the same field, but the
+probe did not print its value there.) Tushare keeps no version history — there is no
+"as published" snapshot to query, so the figures exactly as they were first announced
+are **not recoverable**.
+
+A statement figure in an A-share run therefore means: *the value Tushare holds today
+for that report period*. It does not mean *the value that was on the table on the run
+date*.
+
+The desk does not surface the correction flag: the vendor asks for `ann_date` and the
+line items, not `update_flag`, so a revision is invisible in the run — the figure
+appears under its announcement date with nothing marking it as revised.
+
+`fina_indicator` — the interface behind the reported fundamentals (ROE, margins,
+EPS, book value per share) — has **no `update_flag` at all**. It cannot tell you that
+a figure was later corrected, so the fundamental ratios carry no correction signal
+either.
+
+### 4.2 The announcement date is the vintage of the announcement, not of the figure
+
+Every statement row the desk prints carries its announcement date (`ann_date`), and
+the fundamentals block prints `(announced YYYY-MM-DD)` beside every reported figure.
+That date answers one question: *when did this report become knowable?* It does not
+certify that the number behind it is the number that was published on that day.
+
+On every row the probe saw, the first announcement date and the final one coincided
+(`ann_date == f_ann_date`); for a report that was restated they need not, and the
+desk prints the first of the two.
+
+A report announced **after** the as-of date is invisible: rows are filtered on
+`ann_date <= as-of`, so a quarter that was not yet filed cannot leak into a past
+run. The filter is on the date, not on the content.
+
+### 4.3 A Tushare quarter is year-to-date, not a quarter
+
+The income statement and the cash-flow statement are **cumulative from the start of
+the year**: the 2025-09-30 row covers nine months, not the third quarter alone. A
+single-quarter figure has to be subtracted from the previous cumulative period. The
+balance sheet is the exception — its figures are the balances as of the period end, a
+position rather than a flow, and nothing is subtracted from them.
+
+The tables say so on every row (`2024-03-31 (3 months)`, `2024-06-30 (6 months)`), so
+a quarter is never silently read as a US quarter.
+
+### 4.4 The two markets are not on the same vintage
+
+The US path serves statements **as they were filed with the SEC** (the engine's
+`sec_edgar` vendor) — that is point-in-time exact. The A-share path cannot be: the
+vendor exposes only the current version of a report.
+
+**A run that compares the two markets is comparing them on different data vintages.**
+Say so in the write-up, and do not read a difference between an A-share margin and a
+US margin as a difference in the businesses.
+
+---
+
+## 5. Prices: the adjustment basis
+
+Prices are **forward-adjusted to the adjustment factor in force on the as-of date**
+(前复权, with the as-of day's factor as the base): every bar is scaled by
+`factor(day) / factor(as-of)`, where the factor in force on a day is the last one
+published on or before it.
+
+Consequences:
+
+- The price **on the as-of day is the price that was traded**. The earlier series is
+  put on that same basis, so the series does not show the drop at an ex-dividend date.
+- A factor published **after** the as-of date is never used. A dividend paid after
+  the run date does not rewrite the history the analyst sees.
+- The table names the basis it used: `# Prices in CNY, adjusted with the factor in
+  force on <as-of date>`.
+- Volume is converted: Tushare's `vol` is in lots (手, 100 shares) where the Yahoo
+  path's `Volume` is in shares. The table says which.
+- A frame whose last bar is more than **20 calendar days** before the as-of date is
+  **refused as stale** rather than served — a suspended stock would otherwise be
+  analysed as if it were trading. (Twenty days, not the engine's ten, because a
+  Chinese New Year closure leaves eleven calendar days between two trading days.)
+
+---
+
+## 6. What Tushare does not serve
+
+These are gaps in the data, not in the desk. Each of them changes what an A-share
+run can say.
+
+| Missing | Why | What the run shows instead |
+|---|---|---|
+| **Exchange announcements** (交易所公告) | the A-share announcement interface (`anns_d`) is behind a separately paid permission; it returned `40203` on the probe account | the news feed carries **no announcements** — only broker research reports and market headlines |
+| **Research-report text** (研报正文/摘要) | the `research_report` library, which carries the abstract and the PDF link, is behind a separately paid permission (`40203`) | each report appears as its title, broker, rating, forecast figures and target price — **no body, no abstract, no link** |
+| **Retail sentiment** (StockTwits, Reddit) | those services list US tickers; a Chinese code has no stream and no cashtag | the sentiment analyst's social blocks come back empty — `<stocktwits unavailable: HTTPError>` or `<no Reddit posts found mentioning 600519.SH across ...>`; its news block is Tushare's research reports and headlines |
+| **Insider transactions** | not a Tushare interface | the tool stays on Yahoo: `No insider transactions reported for symbol '600519.SS'` |
+| **China macro data** | FRED and Polymarket are not routed to Tushare | US macro series and market-implied odds; no Chinese macro |
+
+Two more limits of the news feed, worth knowing before a run is read:
+
+- The market headlines are **market-wide**: `major_news` carries no ticker, so its
+  headlines are not about the instrument. The answer says so on every headline line.
+- The headline feed stops at **800 rows** and keeps the *newest* ones, so widening the
+  window does not recover older headlines. The research-report feed is always asked
+  with a date window, because a query without one comes back at the interface's cap.
+
+---
+
+## 7. When a call has no data
+
+The engine has three distinct "nothing here" answers, and they mean different things.
+
+**No data** — the vendor answered, and there is nothing for that ticker or window. The
+agent is given the engine's sentinel and is told to report the data as unavailable
+rather than estimate it:
+
+```
+NO_DATA_AVAILABLE: No usable market data for '600519.SH' from any configured vendor (...).
+```
+
+On the A-share path this is what a ticker Tushare does not know, a report period with
+no announcement by the as-of date, a news window with no research report and no
+headline, and a price frame that is stale all look like.
+
+**Unavailable** — the vendor could not be served: the account was throttled, the
+network failed, or the account has no permission for the interface:
+
+```
+DATA_UNAVAILABLE: no configured vendor could serve get_income_statement right now (...).
+```
+
+A missing permission shows up here, not as an empty table. The run continues and the
+agent is told the data is unavailable; it does not silently fall back to another
+provider.
+
+**Not configured** — the token is missing from the environment, or the API rejected
+it. This is a setup problem, not a data problem: the router re-raises it and the run
+**fails** rather than reporting "no data". If an A-share run dies with a
+not-configured error, check §2 first.
+
+---
+
+## 8. Reviewing an A-share run later
+
+**The caveats that apply to every A-share run:**
+
+1. The statement and indicator figures are the **current, corrected** versions of
+   those report periods — not the versions as published (§4.1).
+2. The announcement date on each figure is the vintage of the **announcement** only
+   (§4.2).
+3. The income and cash-flow figures are **year-to-date cumulative**; the balance
+   sheet's are balances at the period end (§4.3).
+4. The prices are on the **as-of adjustment basis**, and a factor published after the
+   as-of date was not used (§5).
+5. The news feed has **no announcements and no report bodies**, and its headlines are
+   market-wide (§6).
+6. The social sentiment and insider-transaction inputs are **empty** (§6).
+7. It is **not comparable with a US run** on the same footing (§4.4).
+
+**Cost and time.** One sequential Tushare call took a median of **1.5 s**
+(10 calls, 1.2–4.7 s) and the client sustains roughly **30–50 calls/minute**; an
+A-share run makes several calls per instrument (bars, factors, three statements, a
+snapshot, an indicator row, the reports), so the data part of a run is measured in
+minutes, not seconds. The account's concurrency ceiling is untested — no two calls
+were ever in flight during the probe.
+
+---
+
+## 9. Where the evidence is
+
+- [`tushare-field-map.md`](tushare-field-map.md) — the contract: the real field
+  names, the units, the date-parameter semantics per interface, the row caps, the
+  error codes, the measured latency, and what the probe could **not** settle.
+- [`tushare-probe/`](tushare-probe/) — the raw probe output behind it.
+- `backend/tools/tushare_probe.py` — the probe script. It is read-only, it takes the
+  token from the environment and never prints it.

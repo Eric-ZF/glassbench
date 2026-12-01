@@ -1615,6 +1615,63 @@ class TushareWiring(unittest.TestCase):
         install.assert_called_once_with()
 
 
+class TushareEndToEnd(unittest.TestCase):
+    """The whole chain, offline: a run configured for Tushare reaches the Tushare code.
+
+    Three links have to hold at once for an A-share run to be served by Tushare: the
+    variant names the vendor, the vendor is registered in the engine's table, and the
+    engine's own router picks the implementation. This test walks the chain the desk
+    walks -- the run config from settings.py, the registration from tushare_vendor.py,
+    the router from the engine -- with the network replaced by a stand-in client, so a
+    break in any link of it is a failing test here and not a live run that quietly
+    serves another provider's data.
+    """
+
+    def test_a_run_configured_for_tushare_reaches_the_tushare_implementation(self):
+        """engine_config(variant='tushare_cn') + route_to_vendor lands on the Tushare function.
+
+        Install the vendor, build the run config, then call the engine's router
+        with a stubbed client and assert the Tushare implementation was used.
+        """
+        try:
+            from tradingagents.dataflows import router as interface  # 0.5.1 renamed interface to router
+        except ImportError:
+            from tradingagents.dataflows import interface
+        from deskapp.runconfig import CURRENT_CONFIG, install_run_config
+        from deskapp.settings import engine_config
+        from deskapp.tushare_vendor import install_tushare_vendor
+
+        # The desk registers the vendor when the app starts; the router reads the
+        # implementation out of the engine's table when it routes a call.
+        install_tushare_vendor()
+
+        # The config the desk builds for a run on the A-share path.
+        config = engine_config(1, "deepseek-v4-pro", "deepseek-v4-flash", variant="tushare_cn")
+
+        # The run's config travels in a context variable and the engine's get_config
+        # reads it first (see deskapp/runconfig.py), the way the desk's runner sets it.
+        install_run_config()
+        token = CURRENT_CONFIG.set(config)
+        try:
+            # The variant names the vendor for this method, so the router has one chain
+            # to walk and no other provider can answer in its place.
+            self.assertEqual(interface.get_vendor("core_stock_apis", "get_stock_data"), "tushare")
+
+            fake = _FakeMarket(daily=_weekday_bars(date(2024, 6, 10), 5),
+                               factors=_weekday_factors(date(2024, 6, 10), 5))
+            with mock.patch.object(tushare_market, "_client", return_value=fake):
+                answer = interface.route_to_vendor("get_stock_data", "600519.SH", "2024-06-03", "2024-06-10")
+        finally:
+            CURRENT_CONFIG.reset(token)
+
+        # The Tushare implementation answered: it asked Tushare's own interfaces for the
+        # bars and the adjustment factors, and it printed the Tushare table, on the
+        # adjustment basis that was in force on the as-of date.
+        self.assertEqual([name for name, _, _ in fake.calls], ["daily", "adj_factor"])
+        self.assertIn("# Stock data for 600519.SH from 2024-06-03 to 2024-06-10", answer)
+        self.assertIn("adjusted with the factor in force on 2024-06-10", answer)
+
+
 class RunVariant(unittest.TestCase):
     """A live run carries a variant: the one the request names, or the A-share path.
 
