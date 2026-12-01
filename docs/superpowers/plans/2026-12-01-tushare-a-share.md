@@ -283,7 +283,7 @@ Expected: `ImportError: cannot import name 'tushare_client'`
 - 缓存文件为空或字段不全 → 视为 miss，重新请求（照 `vendors/yahoo/ohlcv.py` 的防毒化处理）
 - 任何异常消息里不出现 token
 - **撞上限就二分日期窗口再查**（P0 实测 `major_news` 硬上限 800 行、`report_rc` 5000 行）：`call()` 发现返回行数 ≥ 该 api 的上限时，把 `start_date`/`end_date` 各切一半重查，递归到每段都低于上限，合并去重后返回。**这样与"服务端保留最早还是最新的行"无关**——每段都能完整取回。上限值放在 per-api 常量表里（`major_news` 800、`report_rc` 5000、`anns_d` 2000）
-- **字段集要显式请求**：P0 实测 Tushare 在行数被截断时返回更少的列（`report_rc` 撞 5000 行时少返回 `rating`/`max_price`/`min_price`/`roe`/`ev_ebitda`）→ `call()` 接受可选的 `fields` 参数，由调用方列出所需字段，不依赖默认集
+- **字段集要显式请求**：P0 实测 `report_rc` 的**默认列集在探测当天变过**（14 → 16 → 21 字段），与行数上限无关——所以默认集不可依赖 → `call()` 接受可选的 `fields` 参数，由调用方列出所需字段，并按响应里实际返回的 `fields` 读值
 
 **Tushare 条数上限的处理**（Review Focus #3）：在 `call` 的返回处检查条数——若 `len(items)` 命中该 api 的上限（日线类 6000、报表类 100，取自 Task 1 映射表），**不静默返回**，抛 `VendorUnavailableError`，消息写明"命中接口条数上限，需要分页"。
 
@@ -500,7 +500,7 @@ Expected: `ImportError: cannot import name 'tushare_news'`
 | `announcement` / `anns` / `news_sentiment` / `stock_news` | — | 40101 接口不存在 |
 
 - 主源用 **`report_rc`**（按 ts_code 过滤，带评级与预测），`major_news` 作为补充
-- **必须显式请求 `fields`**：`fields="ts_code,name,report_date,report_title,org_name,quarter,rating,max_price,min_price,eps,pe,roe,ev_ebitda,op_rt,op_pr,tp,np"`。不依赖默认集——P0 实测 Tushare 在行数被截断时返回更少的列（撞 5000 行时少了 `rating`/`max_price`/`min_price`/`roe`/`ev_ebitda`）
+- **必须显式请求 `fields`**：`fields="ts_code,name,report_date,report_title,org_name,quarter,rating,max_price,min_price,eps,pe,roe,ev_ebitda,op_rt,op_pr,tp,np"`。不依赖默认集——P0 实测默认列集在探测当天变过（14 → 16 → 21 字段），与行数上限无关；且按响应里实际返回的 `fields` 读值
 - **一份研报多行**：同一份研报按预测报告期（`quarter`）分行（茅台 2027Q4/2026Q4 各一行）。**按研报聚合**再渲染，否则 68 行会被当成 68 份研报
 - **字段语义（doc_id=292 权威口径，别按名字猜）**：`op_rt`=预测营业收入、`op_pr`=预测营业利润、`tp`=预测利润总额、`np`=预测净利润，**这四个单位都是万元**；`eps`=预测每股收益（元）；`rating`=卖方评级（字符串，如"强烈推荐"）；`max_price`/`min_price`=预测最高/最低目标价（元，**常为 null**）；`op_pr` 也常为 null
 - **单位必须换算**：万元在茅台这种标的上是 8 位数（19406300 万元 = 1940.63 亿），小盘股是 6 位数 → 渲染时统一折算成**亿元**并写明，否则分析师会把它当脏数据
