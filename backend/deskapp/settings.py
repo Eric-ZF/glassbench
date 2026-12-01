@@ -41,7 +41,8 @@ PROVIDERS = {
     "xai":        {"label": "xAI",            "key": "XAI_API_KEY",        "quick": [], "deep": []},
     "qwen":       {"label": "Qwen",           "key": "DASHSCOPE_API_KEY",  "quick": [], "deep": []},
     "glm":        {"label": "GLM",            "key": "ZHIPU_API_KEY",      "quick": [], "deep": []},
-    "minimax":    {"label": "MiniMax",        "key": "MINIMAX_API_KEY",    "quick": [], "deep": []},
+    "minimax":    {"label": "MiniMax",        "key": "MINIMAX_API_KEY",    "quick": ["MiniMax-M3", "MiniMax-M2.7-highspeed", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5"]},
+    "minimax-cn": {"label": "MiniMax (CN)",   "key": "MINIMAX_CN_API_KEY", "quick": ["MiniMax-M3", "MiniMax-M2.7-highspeed", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5"]},
     "mistral":    {"label": "Mistral",        "key": "MISTRAL_API_KEY",    "quick": [], "deep": []},
     "kimi":       {"label": "Kimi",           "key": "MOONSHOT_API_KEY",   "quick": [], "deep": []},
     "groq":       {"label": "Groq",           "key": "GROQ_API_KEY",       "quick": [], "deep": []},
@@ -49,7 +50,7 @@ PROVIDERS = {
     "ollama":     {"label": "Ollama (local)", "key": None,                 "quick": [], "deep": []},
 }
 KEY_ALLOWLIST = ("DEEPSEEK_API_KEY", "FRED_API_KEY", "ALPACA_API_KEY", "ALPACA_SECRET_KEY", "SEC_EDGAR_EMAIL", "OLLAMA_BASE_URL",
-                 "FINANCIAL_DATASETS_API_KEY", "TYPESAFE_API_KEY") + tuple(
+                 "FINANCIAL_DATASETS_API_KEY", "TYPESAFE_API_KEY", "TUSHARE_TOKEN") + tuple(
     p["key"] for p in PROVIDERS.values() if p["key"] and p["key"] != "DEEPSEEK_API_KEY")
 
 # Engine cache and the decision memory log (shared with a CLI install of TradingAgents if you point both here).
@@ -170,6 +171,10 @@ def engine_config(depth: int, deep_model: str, quick_model: str, memory_log_path
             # Valuation as of the run date, served by the engine itself (fork branch desk/edgar-valuation).
             tools["get_fundamentals"] = "sec_edgar,yfinance"
         cfg["tool_vendors"] = tools
+    if variant == "tushare_cn":
+        # The A-share path: prices, indicators, statements, fundamentals and news all come from Tushare.
+        from .tushare_vendor import TUSHARE_METHODS
+        cfg["tool_vendors"] = {m: "tushare" for m in TUSHARE_METHODS}
     return cfg
 
 

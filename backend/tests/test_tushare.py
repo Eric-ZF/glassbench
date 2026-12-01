@@ -24,6 +24,10 @@ The news vendor serves what was published inside the window the analyst asked fo
 it groups the rows of one broker research report: Tushare answers with one row per
 forecast quarter, so the rows of a month would otherwise read as dozens of reports. Its
 tests use hand-made research reports and headlines instead of the network.
+
+The wiring is what makes the engine reach those vendors at all: the implementations are
+registered into the engine's VENDOR_METHODS before a run starts, and the ``tushare_cn``
+variant routes the run's tools to them. A run without the variant keeps the US vendors.
 """
 
 from __future__ import annotations
@@ -1504,6 +1508,97 @@ class TushareNews(unittest.TestCase):
         fake = _FakeNews(major_news=[])
         text = self._global(fake, as_of="2025-11-30", look_back=7)
         self.assertIn("No global news found between 2025-11-23 and 2025-11-30", text)
+
+
+class TushareWiring(unittest.TestCase):
+    """The engine must be able to reach the vendor, and a run must be able to ask for it.
+
+    The imports are inside the tests, so a failure names the module that is missing
+    instead of stopping the whole file from being collected.
+    """
+
+    def test_the_variant_is_listed_for_the_ui(self):
+        """VARIANTS carries a tushare_cn entry with a label and a detail."""
+        from deskapp.variants import VARIANTS, ensure_available
+
+        entry = VARIANTS["tushare_cn"]
+        self.assertTrue(entry["label"])
+        self.assertTrue(entry["detail"])
+        # The run path takes the same id: ensure_available refuses an unknown one.
+        ensure_available("tushare_cn")
+
+    def test_the_variant_routes_every_tushare_method(self):
+        """engine_config(variant="tushare_cn") names tushare for every method in TUSHARE_METHODS."""
+        from deskapp.settings import engine_config
+        from deskapp.tushare_vendor import TUSHARE_METHODS
+
+        cfg = engine_config(1, "deepseek-v4-pro", "deepseek-v4-flash", variant="tushare_cn")
+        self.assertEqual(cfg["tool_vendors"], {m: "tushare" for m in TUSHARE_METHODS})
+
+    def test_a_run_without_the_variant_keeps_the_default_vendors(self):
+        """tool_vendors stays empty by default, so the US path is untouched."""
+        from deskapp.settings import engine_config
+
+        cfg = engine_config(1, "deepseek-v4-pro", "deepseek-v4-flash")
+        self.assertEqual(cfg.get("tool_vendors"), {})
+
+    def test_the_token_is_allowlisted(self):
+        """TUSHARE_TOKEN is in KEY_ALLOWLIST, so load_keys() will read it from .env."""
+        from deskapp.settings import KEY_ALLOWLIST
+
+        self.assertIn("TUSHARE_TOKEN", KEY_ALLOWLIST)
+
+    def test_install_registers_the_vendor_in_the_engine(self):
+        """After install_tushare_vendor(), the engine's VENDOR_METHODS carry a 'tushare' key."""
+        try:
+            from tradingagents.dataflows import router as interface  # 0.5.1 renamed interface to router
+        except ImportError:
+            from tradingagents.dataflows import interface
+        from deskapp.tushare_vendor import TUSHARE_METHODS, install_tushare_vendor
+
+        count = install_tushare_vendor()
+        self.assertEqual(count, len(TUSHARE_METHODS))
+        for method in TUSHARE_METHODS:
+            self.assertIn("tushare", interface.VENDOR_METHODS[method])
+            # The engine routes by category: a method it cannot categorise is refused.
+            self.assertTrue(interface.get_category_for_method(method))
+        # The key names the Tushare implementation, not a copy of another vendor's.
+        self.assertIs(interface.VENDOR_METHODS["get_stock_data"]["tushare"], TUSHARE_METHODS["get_stock_data"])
+
+    def test_the_fundamentals_function_takes_the_ticker_and_the_as_of_date_first(self):
+        """The variant wrapper calls the vendor positionally: fn(ticker, curr_date)."""
+        import inspect
+
+        from deskapp.tushare_vendor import TUSHARE_METHODS
+
+        params = list(inspect.signature(TUSHARE_METHODS["get_fundamentals"]).parameters)
+        self.assertEqual(params[:2], ["ticker", "as_of_date"])
+
+    def test_the_app_registers_the_vendor_when_it_starts(self):
+        """The desk installs the vendor at startup, so no run can start without it.
+
+        The router reads the implementation out of the engine's table when it routes
+        a call, so a run that asks for the vendor before it is installed is refused.
+        """
+        import asyncio
+
+        from deskapp import api
+
+        async def _start():
+            async with api.lifespan(api.app):
+                pass
+
+        loop_before = api.bus.loop
+        try:
+            with mock.patch.object(api, "install_tushare_vendor") as install, \
+                    mock.patch.object(api, "store"), \
+                    mock.patch.object(api, "RunManager"), \
+                    mock.patch.object(api, "BacktestManager"), \
+                    mock.patch.object(api.aihf, "describe", return_value={"installed": False}):
+                asyncio.run(_start())
+        finally:
+            api.bus.loop = loop_before
+        install.assert_called_once_with()
 
 
 if __name__ == "__main__":

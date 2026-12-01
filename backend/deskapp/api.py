@@ -30,6 +30,7 @@ from .frameworks import frameworks as framework_sheets
 from .variants import VARIANTS
 from .settings import AIHF_DEFAULT_MODEL, AIHF_ENGINE, AIHF_PRIVATE_DIR, ANALYST_KEYS, DB_PATH, FRONTEND_DIST, MODELS, PRICING, PROVIDERS, RUNS_DIR, VT_ENGINE, default_trade_date, engine_build, engine_version
 from .store import TERMINAL_STATUSES, Store
+from .tushare_vendor import install_tushare_vendor
 
 store = Store(DB_PATH)
 bus = EventBus(store)
@@ -41,6 +42,9 @@ backtests: BacktestManager | None = None
 async def lifespan(_: FastAPI):
     global manager, backtests
     load_keys()
+    # The engine routes a call by method and vendor key, so the Tushare vendor must be
+    # registered before any run starts: a run that asks for it without it is refused.
+    install_tushare_vendor()
     bus.loop = asyncio.get_running_loop()
     store.mark_interrupted()
     store.pause_interrupted_backtests()
