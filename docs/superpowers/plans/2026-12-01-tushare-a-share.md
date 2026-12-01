@@ -782,7 +782,10 @@ class TushareEndToEnd(unittest.TestCase):
 Run: `cd /projects/glassbench/backend && ../.venv/bin/python -m unittest tests.test_tushare -v`
 Expected: PASS
 
-- [ ] **Step 3: 手工端到端验证（需要真实网络与 token）**
+- [ ] **Step 3: 手工端到端验证（需要真实网络与 token）—— 由控制者执行，不是实现代理**
+
+  这一步要重启服务、跑一次真实 run（消耗 LLM 额度、耗时 4–9 分钟），而且要碰 `.env` 里的凭证。
+ 实现代理只做 Step 1/2/5/6（离线测试 + 文档 + 提交）；控制者（会话）在评审通过后执行本步。
 
 重启服务，跑一个 A 股标的：
 
