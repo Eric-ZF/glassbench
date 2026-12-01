@@ -41,8 +41,8 @@ PROVIDERS = {
     "xai":        {"label": "xAI",            "key": "XAI_API_KEY",        "quick": [], "deep": []},
     "qwen":       {"label": "Qwen",           "key": "DASHSCOPE_API_KEY",  "quick": [], "deep": []},
     "glm":        {"label": "GLM",            "key": "ZHIPU_API_KEY",      "quick": [], "deep": []},
-    "minimax":    {"label": "MiniMax",        "key": "MINIMAX_API_KEY",    "quick": ["MiniMax-M3", "MiniMax-M2.7-highspeed", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5"]},
-    "minimax-cn": {"label": "MiniMax (CN)",   "key": "MINIMAX_CN_API_KEY", "quick": ["MiniMax-M3", "MiniMax-M2.7-highspeed", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5"]},
+    "minimax":    {"label": "MiniMax",        "key": "MINIMAX_API_KEY",    "quick": ["MiniMax-M2.7-highspeed", "MiniMax-M3", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M2.7", "MiniMax-M3", "MiniMax-M2.5"]},
+    "minimax-cn": {"label": "MiniMax (CN)",   "key": "MINIMAX_CN_API_KEY", "quick": ["MiniMax-M2.7-highspeed", "MiniMax-M3", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M2.7", "MiniMax-M3", "MiniMax-M2.5"]},
     "mistral":    {"label": "Mistral",        "key": "MISTRAL_API_KEY",    "quick": [], "deep": []},
     "kimi":       {"label": "Kimi",           "key": "MOONSHOT_API_KEY",   "quick": [], "deep": []},
     "groq":       {"label": "Groq",           "key": "GROQ_API_KEY",       "quick": [], "deep": []},
@@ -152,7 +152,10 @@ def engine_config(depth: int, deep_model: str, quick_model: str, memory_log_path
         deep_think_llm=deep_model,
         quick_think_llm=quick_model,
         backend_url=None,
-        max_tokens=8192,
+        # MiniMax's reasoning models spend much of the budget on thinking, and the
+        # budget is shared with the answer; at 8192 some turns ended with the
+        # answer cut short. The other providers write their answer directly.
+        max_tokens=32768 if provider in ("minimax", "minimax-cn") else 8192,
         llm_max_retries=4,
         max_debate_rounds=depth,
         max_risk_discuss_rounds=depth,
