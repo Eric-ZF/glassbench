@@ -28,3 +28,6 @@ data/aihf_data_cache/
 # the run's events, reports and tool outputs stay in the database and the run folder.
 Vibe-Trading/
 data/runs/*/vt_home/
+
+# Superpowers SDD workspace: ledger, briefs, reports (per-plan scratch)
+.superpowers/
