@@ -20,14 +20,17 @@ repeat: pacing the calls so the account stays under its limit, and caching the
 answers on disk. A cached entry that is empty or short of a column is treated
 as a miss, so a failed fetch cannot poison the cache forever. The pacing only
 works if the same client serves every call, so the vendor modules hold one
-client each rather than building one per call.
+client each rather than building one per call. The token is read from the
+environment when the request is made rather than when the client is built, so
+a client that was built before the desk loaded the token answers once the
+token is there.
 
 A window that comes back at the interface's row cap is not the whole window:
-the feed keeps the newest rows and says nothing about the rest. The client
-splits such a window once and merges the halves, and when even that cannot be
-split -- a single day that comes back at the cap -- it serves the rows it has
-and says that the window may hold more. A hard failure would leave the analyst
-with nothing; a short answer that says it is short is usable and honest.
+the feed says nothing about the rows it dropped. The client splits such a
+window once and merges the halves, and when even that cannot be split -- a
+single day that comes back at the cap -- it serves the rows it has and says
+that the window may hold more. A hard failure would leave the analyst with
+nothing; a short answer that says it is short is usable and honest.
 """
 
 from __future__ import annotations
@@ -79,6 +82,14 @@ ROW_CAPS = {
 # calls and a quota into a wall. One level still recovers a window that was
 # only a little too wide, and the answer says what the split could not get.
 MAX_SPLIT_DEPTH = 1
+
+# The interfaces whose truncated answer is kept on disk. The headline feed is
+# the one: its quota is the tightest on the account -- forty calls a day -- so
+# a truncated window is fetched once and the rest of the day's runs read it
+# from disk. Every other interface's truncated answer is fetched again: a
+# short price series kept on disk would become the permanent answer for a
+# price table, and a price table does not say that it is short.
+CACHEABLE_TRUNCATED = {"major_news"}
 
 # The seconds between two calls. Tushare's documented limit for most interfaces
 # is 500 calls a minute, which is 0.12 seconds apart.
@@ -143,10 +154,24 @@ class TushareClient:
 
     def __init__(self, token: str | None = None, cache_dir: Path | None = None,
                  min_interval: float = DEFAULT_MIN_INTERVAL) -> None:
-        self._token = (token or os.environ.get("TUSHARE_TOKEN") or "").strip()
+        # A token the caller passed is pinned: it is what the caller asked for.
+        # A client built without one reads the environment when it makes the
+        # request, so a client built before the desk loaded the token is not
+        # stuck without one. The vendor modules hold one client each -- that is
+        # what makes the pacing work -- so a client that froze the token when it
+        # was built would never recover.
+        self._token = (token or "").strip()
+        self._pinned = bool(self._token)
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._min_interval = min_interval
         self._last_request: float | None = None
+
+    @property
+    def token(self) -> str:
+        """The token this client sends: the one it was given, or the environment's."""
+        if self._pinned:
+            return self._token
+        return (os.environ.get("TUSHARE_TOKEN") or "").strip()
 
     def call(self, api_name: str, params: dict, fields: str = "") -> list[dict]:
         """POST one Tushare call; returns rows as dicts keyed by the response's field names.
@@ -160,9 +185,9 @@ class TushareClient:
         """The rows for one call, and the row cap the answer came back at.
 
         The second value is None when the answer was whole, and the interface's
-        row cap when it was not: the feed keeps the newest rows and does not say
-        how many it dropped, so the caller says the window may hold more rather
-        than the whole answer failing.
+        row cap when it was not: the feed does not say how many rows it
+        dropped, so the caller says the window may hold more rather than the
+        whole answer failing.
         """
         self._reject_a_blank_symbol(params)
         rows = self._fetch(api_name, params, fields)
@@ -173,7 +198,7 @@ class TushareClient:
         """The rows for one request: the cache first, the API second."""
         import requests
 
-        if not self._token:
+        if not self.token:
             raise VendorNotConfiguredError("TUSHARE_TOKEN is not set: the Tushare vendor cannot be used")
         cached = self._read_cache(api_name, params, fields)
         if cached is not None:
@@ -200,11 +225,15 @@ class TushareClient:
                 f"Tushare answered {api_name} without the requested column(s) "
                 f"{', '.join(sorted(missing))}: the answer would be short"
             )
-        # A whole answer is worth keeping, and so is one that came back at the
-        # row cap: the answer that is served says it is short, and keeping it
-        # saves the calls the tightest interface cannot spare. An empty answer
-        # is not kept: the window may fill up later.
-        if rows:
+        # A whole answer is worth keeping. A truncated one -- an answer that came
+        # back at the interface's row cap -- is kept only for the headline
+        # feed, whose quota the account cannot spare: the answer that is served
+        # says it is short, and the rows are the ones the feed kept. Every other
+        # interface's truncated answer is fetched again, so that a short price
+        # series cannot become the permanent answer for a price table. An empty
+        # answer is not kept: the window may fill up later.
+        truncated = _at_the_cap(api_name, len(rows))
+        if rows and not (truncated and api_name not in CACHEABLE_TRUNCATED):
             self._write_cache(api_name, params, fields, response_fields, items)
         return rows
 
@@ -213,7 +242,7 @@ class TushareClient:
         import requests
 
         self._pace(api_name)
-        body = {"api_name": api_name, "token": self._token, "params": params, "fields": fields}
+        body = {"api_name": api_name, "token": self.token, "params": params, "fields": fields}
         res = requests.post(TUSHARE_API, json=body, timeout=30)
         res.raise_for_status()
         return res.json()
@@ -235,9 +264,10 @@ class TushareClient:
         echoes whatever it likes and the router logs a vendor error at
         WARNING: a message that carried the key would put it in the log.
         """
-        if not self._token:
+        token = self.token
+        if not token:
             return text
-        return text.replace(self._token, "***")
+        return text.replace(token, "***")
 
     # --- the cache ---------------------------------------------------------------------
     def _cache_path(self, api_name: str, params: dict, fields: str) -> Path | None:
@@ -297,9 +327,11 @@ class TushareClient:
         and the tightest interface allows forty calls a day.
 
         A window that cannot be split further -- a single day that comes back at
-        the cap -- is served as it is: the feed keeps the newest rows, so the
-        rows in hand are the newest ones, and the answer says the window may
-        hold more.
+        the cap -- is served as it is: the answer says the window may hold
+        more. Which end of the window the feed kept is not known for every
+        interface -- the headline feed was measured keeping the newest rows --
+        and the answer does not rely on it: the split is what makes the answer
+        independent of it.
         """
         if not _at_the_cap(api_name, len(rows)):
             return rows, None
@@ -315,7 +347,7 @@ class TushareClient:
                 api_name, half, fields, half_rows, depth + 1
             )
             merged.extend(half_rows)
-            capped = half_cap if capped is None else max(capped, half_cap)
+            capped = _merge_caps(capped, half_cap)
         return _dedupe(merged), capped
 
     def _reject_a_blank_symbol(self, params: dict) -> None:
@@ -377,6 +409,21 @@ def _at_the_cap(api_name: str, rows: int) -> bool:
     """Whether the answer is as long as the interface's row cap allows."""
     cap = ROW_CAPS.get(api_name)
     return cap is not None and rows >= cap
+
+
+def _merge_caps(current: int | None, other: int | None) -> int | None:
+    """The cap of two halves of a window: None means that half was whole.
+
+    One half at the cap and the other whole is the ordinary busy-day shape --
+    a busy day earlier in the window and a quiet day later -- so the two are
+    merged without asking which of them carries the cap: the answer is short
+    when either half is short.
+    """
+    if current is None:
+        return other
+    if other is None:
+        return current
+    return max(current, other)
 
 
 def _read_data(payload: dict, api_name: str) -> tuple[list, list]:

@@ -133,8 +133,9 @@ def _client() -> TushareClient:
 
     One client, not one per call: the client paces the calls against the
     account's limit, and a client built per call would pace nothing. It is
-    created on first use, so the token is read from the environment after the
-    desk has loaded it.
+    created on first use, and the client reads the token from the environment
+    when it makes the request, so a client built before the desk loaded the
+    token is not stuck without one.
     """
     global _CLIENT
     if _CLIENT is None:

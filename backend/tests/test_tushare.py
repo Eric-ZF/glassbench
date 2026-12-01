@@ -151,6 +151,30 @@ def _capped_server(rows, cap, keep):
     return post, calls
 
 
+def _capped_halves_server(cap, early_rows, late_rows):
+    """A server whose window comes back at the cap and whose halves may or may not.
+
+    The feed keeps the newest rows of a window that is too long, so a window of
+    more than ``cap`` rows comes back as exactly ``cap`` rows. The rows are
+    dated in the earlier and the later half of the window, so one half can be
+    long -- and come back at the cap -- while the other is short and comes back
+    whole. That is the busy-day shape: a busy day earlier in the window and a
+    quiet day later.
+    """
+    rows = [("20250102", n) for n in range(early_rows)]
+    rows += [("20250107", n) for n in range(early_rows, early_rows + late_rows)]
+    calls = []
+
+    def post(api_name, params, fields=""):
+        calls.append((api_name, dict(params), fields))
+        window = [row for row in rows if params["start_date"] <= row[0] <= params["end_date"]]
+        if len(window) > cap:
+            window = window[-cap:]
+        return _payload(["pub_time", "n"], [[day, n] for day, n in window])
+
+    return post, calls
+
+
 class TushareClientCalls(unittest.TestCase):
     """The client turns a Tushare answer into rows, and a failure into a typed error."""
 
@@ -321,6 +345,32 @@ class TushareClientCalls(unittest.TestCase):
         self.assertEqual(len(got), 100)
         self.assertIsNone(cap, "the answer was whole")
 
+    def test_the_two_halves_merge_whether_one_of_them_is_capped_or_not(self):
+        """A busy day earlier in the window and a quiet day later must not raise.
+
+        The two halves of a split window can each be whole or each come back at
+        the cap, and the answer has to come back in all four cases. Comparing a
+        cap with "no cap" used to raise a TypeError, and that is neither of the
+        engine's vendor errors: the router caught it generically and rendered a
+        Python message where the data-unavailable sentinel belonged.
+        """
+        for early, late, expected_rows, expected_cap in (
+            (400, 401, 801, None),     # neither half at the cap
+            (1200, 400, 1200, 800),    # the earlier half at the cap
+            (400, 1200, 1200, 800),    # the later half at the cap
+            (1200, 1200, 1600, 800),   # both halves at the cap
+        ):
+            with self.subTest(early=early, late=late):
+                post, calls = _capped_halves_server(800, early, late)
+                client = tushare_client.TushareClient(token="test-token")
+                client._post = post
+                got, cap = client.call_capped(
+                    "major_news", {"start_date": "20250101", "end_date": "20250108"}
+                )
+                self.assertEqual(len(got), expected_rows, "the answer came back")
+                self.assertEqual(cap, expected_cap, "the answer says whether it is short")
+                self.assertEqual(len(calls), 3, "the window and its two halves")
+
     def test_a_capped_answer_is_kept_on_disk(self):
         """A short answer is worth keeping: the tightest interface cannot spare the call.
 
@@ -337,6 +387,48 @@ class TushareClientCalls(unittest.TestCase):
             client.call("major_news", {"start_date": "20250101", "end_date": "20250101"})
         self.assertEqual(len(cached), 1, "the capped answer was kept on disk")
         self.assertEqual(len(calls), 1, "the second call was served from the cache")
+
+    def test_a_truncated_answer_served_from_the_cache_still_says_it_is_truncated(self):
+        """The disk cache must not turn a short answer into a whole one.
+
+        The headline feed's truncated answer is kept, so the quota is not
+        re-bought -- but the answer that comes back off the disk has to say it
+        is short, or the truncation would be invisible.
+        """
+        rows = _dated_rows(1000, date(2025, 1, 1), per_day=1000)
+        post, calls = _capped_server(rows, 800, "newest")
+        with tempfile.TemporaryDirectory() as tmp:
+            client = tushare_client.TushareClient(token="test-token", cache_dir=Path(tmp))
+            client._post = post
+            first, first_cap = client.call_capped(
+                "major_news", {"start_date": "20250101", "end_date": "20250101"}
+            )
+            second, second_cap = client.call_capped(
+                "major_news", {"start_date": "20250101", "end_date": "20250101"}
+            )
+        self.assertEqual(first_cap, 800)
+        self.assertEqual(second_cap, 800, "the cached answer still says it is short")
+        self.assertEqual(len(second), 800)
+        self.assertEqual(len(calls), 1, "the second call was served from the cache")
+
+    def test_a_truncated_price_series_is_not_kept_on_disk(self):
+        """A short price series kept on disk would be the permanent answer.
+
+        The headline feed's truncated answer is kept, because its quota cannot
+        spare the call. A truncated price series is fetched again, so a run that
+        comes later does not read an earlier run's short series as the whole
+        window.
+        """
+        rows = [["2025010%d" % (n % 9 + 1), n] for n in range(6000)]
+        with tempfile.TemporaryDirectory() as tmp:
+            client, transport = _client([_payload(["trade_date", "n"], rows),
+                                         _payload(["trade_date", "n"], rows)],
+                                        cache_dir=Path(tmp))
+            client.call("daily", {"ts_code": "600519.SH"})
+            cached = list(Path(tmp).glob("daily-*.json"))
+            client.call("daily", {"ts_code": "600519.SH"})
+        self.assertEqual(cached, [], "the truncated price series was not kept on disk")
+        self.assertEqual(len(transport.calls), 2, "the truncated window was fetched again")
 
     def test_an_empty_answer_is_not_kept_on_disk(self):
         """An empty window may fill up later, so it is not kept."""
@@ -451,6 +543,39 @@ class TushareClientCalls(unittest.TestCase):
             with self.assertRaises(VendorNotConfiguredError):
                 client.call("daily", {"ts_code": "600519.SH"})
         self.assertEqual(transport.calls, [])
+
+    def test_a_client_built_before_the_token_appears_answers_afterwards(self):
+        """A client held by a vendor module must not be stuck without a token.
+
+        The modules hold one client each -- that is what makes the pacing work
+        -- so a client built before the desk loaded the token would never
+        answer, while a client built per call would have recovered. The client
+        reads the environment when it makes the request, so the token that
+        appeared is the one that is sent.
+        """
+        with mock.patch.dict(os.environ, {"TUSHARE_TOKEN": ""}):
+            client = tushare_client.TushareClient()
+            with self.assertRaises(VendorNotConfiguredError):
+                client.call("daily", {"ts_code": "600519.SH"})
+        with mock.patch.dict(os.environ, {"TUSHARE_TOKEN": "token-that-arrived"}), \
+                mock.patch.object(tushare_client.time, "sleep"):
+            with mock.patch("requests.post") as post:
+                post.return_value.json.return_value = _payload(["ts_code"], [["600519.SH"]])
+                rows = client.call("daily", {"ts_code": "600519.SH"})
+            self.assertEqual(post.call_args.kwargs["json"]["token"], "token-that-arrived")
+        self.assertEqual(rows, [{"ts_code": "600519.SH"}])
+
+    def test_a_client_notices_a_token_that_changed(self):
+        """A token that was replaced is the one that is sent."""
+        client = tushare_client.TushareClient()
+        for token in ("first-token", "second-token"):
+            with self.subTest(token=token):
+                with mock.patch.dict(os.environ, {"TUSHARE_TOKEN": token}), \
+                        mock.patch.object(tushare_client.time, "sleep"):
+                    with mock.patch("requests.post") as post:
+                        post.return_value.json.return_value = _payload(["ts_code"], [["600519.SH"]])
+                        client.call("daily", {"ts_code": "600519.SH"})
+                    self.assertEqual(post.call_args.kwargs["json"]["token"], token)
 
     def test_a_blank_symbol_is_rejected_before_the_request(self):
         """A blank ts_code can only come back as no data, so it never reaches the API."""
@@ -1542,9 +1667,9 @@ class TushareNews(unittest.TestCase):
 
         The feed carries broker research reports and nothing else, so what was
         checked is the broker's research reports. The message must not say
-        "no news": the announcements and the headlines this account cannot read
-        are a different matter, and the analyst is told the data is unavailable
-        rather than that the company had no news.
+        "no news": the exchange announcements and the research-report library
+        this account cannot read are a different matter, and the analyst is
+        told the data is unavailable rather than that the company had no news.
         """
         fake = _FakeNews(report_rc=[], major_news=[])
         with self.assertRaises(NoMarketDataError) as caught:
@@ -1553,6 +1678,33 @@ class TushareNews(unittest.TestCase):
         self.assertIn("no broker research report", message)
         self.assertIn("report_rc", message)
         self.assertNotIn("returned no news", message)
+
+    def test_the_empty_ticker_news_names_the_interfaces_the_account_cannot_read(self):
+        """The account can read the market-wide headline feed; it cannot read these.
+
+        Saying it cannot read "the headlines" is false -- it reads the headline
+        feed every run -- and a reader who took the message at face value would
+        not ask for the market-wide news.
+        """
+        fake = _FakeNews(report_rc=[])
+        with self.assertRaises(NoMarketDataError) as caught:
+            self._news(fake)
+        message = str(caught.exception)
+        self.assertIn("anns_d", message)
+        self.assertIn("research_report", message)
+        self.assertNotIn("the headlines this account cannot read", message)
+
+    def test_the_empty_ticker_news_says_the_feed_was_capped(self):
+        """A capped report feed may have dropped a report published in the window.
+
+        The claim that there was no research report is a claim about the feed's
+        rows; when the feed was cut off at its cap, the rows it dropped may
+        include one published inside the window.
+        """
+        fake = _FakeNews(report_rc=[], capped=["report_rc"])
+        with self.assertRaises(NoMarketDataError) as caught:
+            self._news(fake)
+        self.assertIn("came back at its cap of 3000 rows", str(caught.exception))
 
     def test_one_report_is_one_entry_however_many_quarters_it_covers(self):
         """A report arrives as one row per forecast quarter; it is one entry."""
@@ -1755,6 +1907,41 @@ class TushareNews(unittest.TestCase):
         self.assertIn("came back at its cap of 800 rows", text)
         self.assertIn("may be missing", text)
         self.assertIn("does not say how many it dropped", text)
+
+    def test_the_headline_note_says_the_feed_keeps_the_newest_rows(self):
+        """That one was measured: the probe output shows the newest slice kept."""
+        fake = _FakeNews(
+            major_news=[_major_news_row("2025-11-27 23:58:13", "头条")],
+            capped=["major_news"],
+        )
+        text = self._global(fake, as_of="2025-11-27", look_back=7)
+        self.assertIn("keeps the newest rows", text)
+
+    def test_the_research_report_note_does_not_claim_which_end_the_feed_keeps(self):
+        """Only the headline feed was measured keeping the newest rows.
+
+        The research-report query never reached its cap, so which end it keeps
+        is unmeasured, and the answer must not claim it.
+        """
+        fake = _FakeNews(
+            report_rc=[_report_rc_row("20251130", "贵州茅台")],
+            capped=["report_rc"],
+        )
+        text = self._news(fake)
+        self.assertIn("came back at its cap of 3000 rows", text)
+        self.assertNotIn("newest rows", text)
+
+    def test_an_empty_global_answer_says_the_feed_was_capped(self):
+        """A capped feed that kept nothing in the window must not claim there was none.
+
+        The cap dropped rows the desk does not count, so "no market-wide
+        headlines found" would be a claim of absence the desk knows may be
+        false.
+        """
+        fake = _FakeNews(major_news=[], capped=["major_news"])
+        text = self._global(fake, as_of="2025-11-30", look_back=7)
+        self.assertNotIn("No market-wide headlines found", text)
+        self.assertIn("came back at its cap of 800 rows", text)
 
     def test_a_capped_research_report_window_says_what_may_be_missing(self):
         """The ticker feed says it too: a short answer must not read as the whole."""

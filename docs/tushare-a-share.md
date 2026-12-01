@@ -328,7 +328,7 @@ calls. The caps are:
 
 | Interface | Rows per call | Where the number comes from |
 |---|---|---|
-| `major_news` | 800 | **measured** — a 2-day, a 9-day and an 11-month window all came back at exactly 800 |
+| `major_news` | 800 | **measured** — a 2-day, a 6-day, a 9-day, a 40-day and an 11-month window all came back at exactly 800 |
 | `report_rc` | 3000 | the documentation's 单次最大3000条; **5000** was measured on this account, so the desk splits at the smaller number |
 | `daily`, `adj_factor`, `daily_basic` | 6000 | the documentation (the field map's §1.2 table); the desk's own windows are far narrower, so this cap is a safety net |
 | `income`, `balancesheet`, `cashflow` | 100 | the documentation; the statements are asked for one report period at a time, so they never come near it |
@@ -345,8 +345,8 @@ window left to ask for. The desk serves the rows the feed kept (the newest ones)
 **says in the answer that some headlines in the window may be missing**:
 
 > The feed came back at its cap of 800 rows for this window, so some headlines in the
-> window may be missing; the feed keeps the newest rows and does not say how many it
-> dropped.
+> window may be missing; the feed does not say how many it dropped. The feed keeps the
+> newest rows.
 
 The count of the missing rows is not knowable — the feed does not report it — and the
 answer says so rather than guessing. The answer also says how many of the rows it
@@ -462,8 +462,8 @@ not-configured error, check §2 first.
    window that ends today keeps serving the morning's headlines (§6.1).
 9. The global headlines may be **a short answer**: when the feed comes back at its
    800-row cap the answer says that some headlines in the window may be missing,
-   because the feed keeps the newest rows and does not say how many it dropped
-   (§6.1).
+   because the feed does not say how many it dropped — and, for this feed, that it
+   keeps the newest rows (§6.1).
 10. Every figure is on Tushare's own scale — the units and the conversions are in
     §4.5, and the tables carry their own labels. A field the answer does not carry is
     printed as `n/a`, never as a zero and never left out.

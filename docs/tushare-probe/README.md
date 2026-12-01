@@ -21,6 +21,7 @@ with `TUSHARE_TOKEN=<token> python3 -I backend/tools/tushare_probe.py`, probe 3 
 and the same for the others). Every script reads the token from the `TUSHARE_TOKEN`
 environment variable and stops with a clear message when it is not set; none of them
 reads the repository's `.env` by path any more, so they do not depend on where the
-repository lives. The only change made to the copied sources is that token source: probe 3
-read the token from the environment and was copied unchanged, and everything else is
-byte-identical to the scripts that produced the outputs.
+repository lives. The only change made to the copied sources is that token source: probe 3 was
+recorded reading `TUSHARE_API_TOKEN` first, and its copy reads `TUSHARE_TOKEN` like
+every other script; everything else is byte-identical to the scripts that produced
+the outputs.

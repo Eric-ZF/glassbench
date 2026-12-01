@@ -36,12 +36,13 @@ the day must still be in a later run's answer, and that feed's quota is not
 the tight one.
 
 **A window that comes back at the feed's row cap is served with a note, not
-refused.** The feed keeps the newest rows and does not say how many it
-dropped, so the answer says what is known -- the cap the feed reached -- and
-says plainly that some headlines in the window may be missing. Refusing the
-answer instead would leave the analyst with nothing on a busy day, and the
-quota is too small to buy the whole window with a split: one day of headlines
-can exceed the cap on its own.
+refused.** The feed does not say how many rows it dropped, so the answer says
+what is known -- the cap the feed reached -- and says plainly that some
+headlines in the window may be missing. Refusing the answer instead would
+leave the analyst with nothing on a busy day, and the quota is too small to
+buy the whole window with a split: one day of headlines can exceed the cap on
+its own. Which end of the window the headline feed keeps was measured -- it
+keeps the newest rows -- and only that feed's answer says so.
 """
 
 from __future__ import annotations
@@ -106,7 +107,7 @@ def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
     limit = get_config().get("news_article_limit", DEFAULT_NEWS_LIMIT)
     reports, cap = _research_reports(_client(), ts_code, start, as_of)
     if not reports:
-        raise NoMarketDataError(symbol, ts_code, _no_news_detail(ts_code, start, as_of))
+        raise NoMarketDataError(symbol, ts_code, _no_news_detail(ts_code, start, as_of, cap))
     entries = reports[:limit]
     hidden = len(reports) - len(entries)
     return _answer(
@@ -146,7 +147,7 @@ def get_tushare_global_news(
     if not rows:
         # What was checked is the market-wide headline feed: an empty answer says
         # the feed had no headline for that window, not that the market was quiet.
-        return f"No market-wide headlines found between {start.isoformat()} and {as_of.isoformat()}\n"
+        return _no_headlines(start, as_of, cap)
     entries = [_render_headline(row) for row in rows[:limit]]
     hidden = len(rows) - len(entries)
     return _answer(
@@ -154,7 +155,7 @@ def get_tushare_global_news(
         entries,
         hidden,
         limit,
-        _cap_note(cap, "headlines"),
+        _cap_note(cap, "headlines", newest=True),
     )
 
 
@@ -163,8 +164,9 @@ def _client() -> TushareClient:
 
     One client for the module, not one per call: the client paces the calls
     against the account's limit, and a client built per call paces nothing.
-    It is created on first use, so the token is read from the environment
-    after the desk has loaded it.
+    It is created on first use, and the client reads the token from the
+    environment when it makes the request, so a client built before the desk
+    loaded the token is not stuck without one.
 
     The research-report feed is not cached: a report published during the day
     must still be in a later run's answer.
@@ -313,40 +315,75 @@ def _label(symbol: str, ts_code: str) -> str:
     return ts_code if ts_code == asked else f"{ts_code} (from {asked})"
 
 
-def _no_news_detail(ts_code: str, start: date, as_of: date) -> str:
+def _no_news_detail(ts_code: str, start: date, as_of: date, cap: int | None = None) -> str:
     """Why there is no news: the research-report feed had nothing for the window.
 
     The feed carries broker research reports and nothing else, so what was
     checked is the broker's research reports: an empty answer says there was no
-    research report, not that the instrument had no news. The announcements and
-    the headlines this account cannot read are a different matter, and saying
-    "no news" would be a claim about them that nothing here supports.
+    research report, not that the instrument had no news. The interfaces this
+    account cannot read -- the exchange announcements and the research-report
+    library -- are a different matter, and saying "no news" would be a claim
+    about them that nothing here supports.
+
+    A feed that came back at its row cap is a third thing again: the reports it
+    dropped may include ones published in the window, so the answer says the
+    feed was cut off rather than claiming the window was empty.
 
     A feed that could not be served is a different fact again -- it raises the
     engine's "unavailable" error instead of this one.
     """
     window = f"between {start.isoformat()} and {as_of.isoformat()}"
-    return (
+    detail = (
         f"tushare returned no broker research report for {ts_code} {window}: the "
         f"report_rc feed carries broker research reports only, so this says nothing "
-        f"about the announcements and the headlines this account cannot read"
+        f"about the exchange announcements (anns_d) and the research-report library "
+        f"(research_report), which this account cannot read"
+    )
+    if cap is not None:
+        detail += (
+            f"; the feed came back at its cap of {cap} rows for this window, so the "
+            f"reports it dropped may include ones published in the window"
+        )
+    return detail
+
+
+def _no_headlines(start: date, as_of: date, cap: int | None) -> str:
+    """The answer for a window the headline feed returned nothing for.
+
+    A feed that answered whole says what it means: the market-wide headline
+    feed had nothing in this window. A feed that came back at its cap says
+    what it knows: the feed was cut off, so the rows it kept may not cover the
+    window, and the number of headlines in the window is not known. An answer
+    that claimed there was no news would be a claim the desk cannot support.
+    """
+    window = f"between {start.isoformat()} and {as_of.isoformat()}"
+    if cap is None:
+        return f"No market-wide headlines found {window}\n"
+    return (
+        f"No market-wide headline {window} among the rows the feed returned: the feed "
+        f"came back at its cap of {cap} rows for this window, so the rows it kept may "
+        f"not cover the window, and the number of headlines in it is not known.\n"
     )
 
 
-def _cap_note(cap: int | None, noun: str) -> str:
+def _cap_note(cap: int | None, noun: str, newest: bool = False) -> str:
     """The note that says the feed's row cap may have cost the answer some rows.
 
-    The feed keeps the newest rows and does not say how many it dropped, so the
-    answer says what is known -- the cap it reached -- and says plainly that
-    the count of the missing rows is not known. An answer that hid the shortfall
-    would read as the whole window.
+    The feed does not say how many rows it dropped, so the answer says what is
+    known -- the cap it reached -- and says plainly that the count of the
+    missing rows is not known. An answer that hid the shortfall would read as
+    the whole window.
+
+    Which end of the window the feed keeps was measured on the headline feed
+    only, so the newest-rows half of the note is claimed for that feed alone.
     """
     if cap is None:
         return ""
+    kept = " The feed keeps the newest rows." if newest else ""
     return (
         f"The feed came back at its cap of {cap} rows for this window, so some {noun} "
-        f"in the window may be missing; the feed keeps the newest rows and does not "
-        f"say how many it dropped.\n"
+        f"in the window may be missing; the feed does not say how many it dropped."
+        f"{kept}\n"
     )
 
 
