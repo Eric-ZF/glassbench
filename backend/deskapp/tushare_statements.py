@@ -17,9 +17,11 @@ Two rules carry the point-in-time correctness of this vendor:
   the values Tushare holds under the original announcement date.
 
 One interface difference matters to a reader who compares the two markets: a US
-10-Q covers three months, while Tushare's statement figures are **year-to-date
-cumulative** for every period. Each row names the span it covers, so an
-A-share quarter is not read as a US quarter.
+10-Q covers three months, while Tushare's income statement and cash-flow
+figures are **year-to-date cumulative** for every period. The balance sheet is
+a position rather than a flow, so its figures are the balances as of the
+period end. Each row names the span it covers, so an A-share quarter is not
+read as a US quarter.
 
 The date parameters are not the same on every interface, which was measured
 rather than recalled (see ``docs/tushare-field-map.md``): on the three
@@ -262,12 +264,20 @@ def _render_statement(
     spec: dict, rows: list[dict], ts_code: str, freq: str, as_of: date
 ) -> str:
     """The table the analyst reads: one row per report period, with its announcement date."""
+    # A balance sheet is a stock, not a flow: its amounts are the balances as of
+    # the period end. The income statement and the cash-flow statement are flows:
+    # their amounts are cumulative for the year to date.
+    amounts = (
+        "Amounts are the balances as of the period end, not cumulative"
+        if spec["api_name"] == "balancesheet"
+        else "Amounts are year-to-date cumulative, not single-quarter"
+    )
     header = (
         f"# {spec['title']} for {ts_code} ({freq} report periods, each row stating the "
         f"span it covers),\n# CNY in millions unless the row says otherwise\n"
         f"# Tushare {spec['api_name']} announced on or before {as_of.isoformat()}, "
         f"at the values Tushare holds for those reports\n"
-        f"# Amounts are year-to-date cumulative, not single-quarter; Tushare serves each "
+        f"# {amounts}; Tushare serves each "
         f"report's\n# corrected version, so a figure may differ from the value first published.\n\n"
     )
     header_row = ",".join(

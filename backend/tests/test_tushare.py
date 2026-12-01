@@ -842,6 +842,30 @@ class TushareStatements(unittest.TestCase):
         ])
         self.assertIn("year-to-date cumulative", self._income(fake))
 
+    def test_the_amounts_are_described_as_the_statement_kind_allows(self):
+        """A balance is a stock, not a flow: only the flow statements are cumulative.
+
+        The income statement and the cash-flow statement carry the year's figures
+        to date. The balance sheet carries the balances as of the period end, so
+        calling its amounts cumulative would say something false of them.
+        """
+        fake = _FakeStatements(
+            balancesheet=[_report_row("20240331", "20240430", total_assets=304_738_184_929.86)],
+            cashflow=[_report_row("20240331", "20240430", n_cashflow_act=38_196_802_155.27)],
+            income=[_report_row("20240331", "20240430", revenue=51_943_450_583.77)],
+        )
+        with mock.patch.object(tushare_statements, "_client", return_value=fake):
+            balance = tushare_statements.get_tushare_balance_sheet("600519.SH", "quarterly", "2024-06-10")
+            cash = tushare_statements.get_tushare_cashflow("600519.SH", "quarterly", "2024-06-10")
+            income = tushare_statements.get_tushare_income_statement("600519.SH", "quarterly", "2024-06-10")
+        # The balance sheet's amounts are a position at the period end, not a running total.
+        self.assertNotIn("year-to-date cumulative", balance)
+        self.assertIn("balances as of the period end", balance)
+        self.assertIn("not cumulative", balance)
+        # The two flow statements keep the year-to-date wording.
+        self.assertIn("year-to-date cumulative", income)
+        self.assertIn("year-to-date cumulative", cash)
+
     def test_each_row_states_the_span_its_figures_cover(self):
         """The span of a row is never left to be inferred, as in the US path.
 
