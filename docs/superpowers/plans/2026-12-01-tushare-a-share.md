@@ -642,7 +642,14 @@ run selects them through the ``tushare_cn`` variant's ``tool_vendors``.
   ```python
   "tushare_cn": {"label": "Tushare A 股", "detail": "行情、三大报表、财务指标和公告走 Tushare（中国版端点）。仅适用于 A 股标的（.SH/.SZ）；美股标的请用默认变体。"},
   ```
-- `api.py`：在调用 `load_keys()` 的同一处（启动路径上，早于任何 run）调用 `install_tushare_vendor()`
+- `api.py`：在 `lifespan()` 里 `load_keys()` 之后（`api.py:43`）调用 `install_tushare_vendor()`。
+  必须在任何 run 之前注册——`route_to_vendor` 是按 `VENDOR_METHODS[method][vendor]` 取实现的，缺了就抛 ValueError。
+  注意 `install_variants()` 是在 **run 时**（`runner.py:40`，`RunManager` 构造时）调的，它会遍历
+  `VENDOR_METHODS["get_fundamentals"]` 把每个 vendor 都包一层 `_with_valuation`。
+  **这不冲突**：一次 run 只有一个变体 id（`CURRENT_CAPTURE.variant`），
+  `_with_valuation` 的 `pit_valuation` 分支只在变体正好是 `pit_valuation` 时才触发，而那是 SEC 专属的。
+  Tushare 的 `get_tushare_fundamentals(ticker, as_of_date=None)` 位置参数顺序与包装器调用的
+  `fn(ticker, curr_date, *args, **kwargs)` 一致，不会错位
 - `.env.example`：加 `TUSHARE_TOKEN=`（放在 LLM provider 段之后，注释说明它是 token 不是 API key）
 
 - [ ] **Step 5: 运行测试确认通过**
