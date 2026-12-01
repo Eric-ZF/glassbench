@@ -161,7 +161,10 @@ def engine_config(depth: int, deep_model: str, quick_model: str, memory_log_path
         llm_max_retries=4,
         max_debate_rounds=depth,
         max_risk_discuss_rounds=depth,
-        output_language="English",
+        # The agents write their prose in this language; the machine-read lines the
+        # format asks for ("**Rating**:", "FINAL TRANSACTION PROPOSAL:") stay in
+        # English, because the rating extractor only matches those labels.
+        output_language="Chinese",
         checkpoint_enabled=False,
         results_dir=str(DATA_DIR / "engine_logs"),
         data_cache_dir=str(ENGINE_STATE_DIR / "cache"),
