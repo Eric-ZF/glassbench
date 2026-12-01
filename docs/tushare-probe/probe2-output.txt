@@ -1,0 +1,62 @@
+=== A) income 的查询参数语义 ===
+  income period=20250930                               rows=1 (1269ms)
+       {"end_date": "20250930", "ann_date": "20251030", "f_ann_date": "20251030", "report_type": "1", "comp_type": "1", "total_revenue": 130903889634.88, "n_income": 66898804746.17, "n_income_attr_p": 64626746712.18, "update_flag": "1"}
+  income start=20250101 end=20251231                   rows=4 (2555ms)
+       {"end_date": "20250930", "ann_date": "20251030", "f_ann_date": "20251030", "report_type": "1", "comp_type": "1", "total_revenue": 130903889634.88, "n_income": 66898804746.17, "n_income_attr_p": 64626746712.18, "update_flag": "1"}
+       {"end_date": "20250630", "ann_date": "20250813", "f_ann_date": "20250813", "report_type": "1", "comp_type": "1", "total_revenue": 91093762553.97, "n_income": 46986681449.24, "n_income_attr_p": 45402962298.1, "update_flag": "1"}
+       {"end_date": "20250331", "ann_date": "20250430", "f_ann_date": "20250430", "report_type": "1", "comp_type": "1", "total_revenue": 51443450583.77, "n_income": 27774636011.61, "n_income_attr_p": 26847474238.76, "update_flag": "1"}
+       {"end_date": "20241231", "ann_date": "20250403", "f_ann_date": "20250403", "report_type": "1", "comp_type": "1", "total_revenue": 174144069958.25, "n_income": 89334728025.9, "n_income_attr_p": 86228146421.62, "update_flag": "1"}
+  income ann_date=20251030                             rows=1 (1677ms)
+       {"end_date": "20250930", "ann_date": "20251030", "f_ann_date": "20251030", "report_type": "1", "comp_type": "1", "total_revenue": 130903889634.88, "n_income": 66898804746.17, "n_income_attr_p": 64626746712.18, "update_flag": "1"}
+  income start=end=20251030                            rows=1 (1379ms)
+       {"end_date": "20250930", "ann_date": "20251030", "f_ann_date": "20251030", "report_type": "1", "comp_type": "1", "total_revenue": 130903889634.88, "n_income": 66898804746.17, "n_income_attr_p": 64626746712.18, "update_flag": "1"}
+  income period=20250630                               rows=1 (1945ms)
+       {"end_date": "20250630", "ann_date": "20250813", "f_ann_date": "20250813", "report_type": "1", "comp_type": "1", "total_revenue": 91093762553.97, "n_income": 46986681449.24, "n_income_attr_p": 45402962298.1, "update_flag": "1"}
+  income period=20250331                               rows=1 (3249ms)
+       {"end_date": "20250331", "ann_date": "20250430", "f_ann_date": "20250430", "report_type": "1", "comp_type": "1", "total_revenue": 51443450583.77, "n_income": 27774636011.61, "n_income_attr_p": 26847474238.76, "update_flag": "1"}
+
+=== B) 追溯调整: 同一 end_date 是否有多行 (原始 vs 修订) ===
+  income period=20250630 + 公告日宽窗                       rows=1 (1254ms)
+       {"end_date": "20250630", "ann_date": "20250813", "f_ann_date": "20250813", "report_type": "1", "comp_type": "1", "total_revenue": 91093762553.97, "n_income": 46986681449.24, "n_income_attr_p": 45402962298.1, "update_flag": "1"}
+  income period=20250930 + 公告日宽窗                       rows=1 (3377ms)
+       {"end_date": "20250930", "ann_date": "20251030", "f_ann_date": "20251030", "report_type": "1", "comp_type": "1", "total_revenue": 130903889634.88, "n_income": 66898804746.17, "n_income_attr_p": 64626746712.18, "update_flag": "1"}
+  income period=20241231 + 公告日宽窗                       rows=1 (1358ms)
+       {"end_date": "20241231", "ann_date": "20250403", "f_ann_date": "20250403", "report_type": "1", "comp_type": "1", "total_revenue": 174144069958.25, "n_income": 89334728025.9, "n_income_attr_p": 86228146421.62, "update_flag": "1"}
+
+=== C) fina_indicator / balancesheet / cashflow 的日期语义 ===
+  fina_indicator start=20250101 end=20251231           rows=5 (2229ms)
+       {"end_date": "20251231", "ann_date": "20260417", "roe": 34.462, "roe_dt": 34.4507, "grossprofit_margin": 91.1796, "debt_to_assets": 16.4154}
+       {"end_date": "20250930", "ann_date": "20251030", "roe": 26.3688, "roe_dt": 26.3908, "grossprofit_margin": 91.2934, "debt_to_assets": 12.8088}
+       {"end_date": "20250630", "ann_date": "20250813", "roe": 19.2486, "roe_dt": 19.2432, "grossprofit_margin": 91.2993, "debt_to_assets": 14.7549}
+       {"end_date": "20250331", "ann_date": "20250430", "roe": 10.9255, "roe_dt": 10.9265, "grossprofit_margin": 91.9736, "debt_to_assets": 14.143}
+       {"end_date": "20250331", "ann_date": "20250430", "roe": 10.9255, "roe_dt": 10.9265, "grossprofit_margin": 91.9736, "debt_to_assets": 14.143}
+  fina_indicator period=20250930                       rows=1 (1244ms)
+       {"end_date": "20250930", "ann_date": "20251030", "roe": 26.3688, "roe_dt": 26.3908, "grossprofit_margin": 91.2934, "debt_to_assets": 12.8088}
+  balancesheet period=20250930                         rows=1 (1717ms)
+       {"end_date": "20250930", "ann_date": "20251030", "total_assets": 304738184929.86, "total_liab": 39033160057.01, "total_hldr_eqy_exc_min_int": 257069964386.23}
+  balancesheet start=20250101 end=20251231             rows=4 (1443ms)
+       {"end_date": "20250930", "ann_date": "20251030", "total_assets": 304738184929.86, "total_liab": 39033160057.01, "total_hldr_eqy_exc_min_int": 257069964386.23}
+       {"end_date": "20250630", "ann_date": "20250813", "total_assets": 292257789095.51, "total_liab": 43122202832.76, "total_hldr_eqy_exc_min_int": 238646536390.48}
+       {"end_date": "20250331", "ann_date": "20250430", "total_assets": 312368697395.05, "total_liab": 44178362224.66, "total_hldr_eqy_exc_min_int": 258357842676.41}
+       {"end_date": "20241231", "ann_date": "20250403", "total_assets": 298944579918.7, "total_liab": 56933264798.1, "total_hldr_eqy_exc_min_int": 233105984399.47}
+  cashflow period=20250930                             rows=2 (2453ms)
+       {"end_date": "20250930", "ann_date": "20251030", "n_cashflow_act": 38196802155.27, "n_cash_flows_fnc_act": -43243803506.28}
+       {"end_date": "20250930", "ann_date": "20251030", "n_cashflow_act": 38196802155.27, "n_cash_flows_fnc_act": -43243803506.28}
+
+=== D) 公告/新闻接口探测 (哪些存在且有权限) ===
+  anns                 code=40101 请指定正确的接口名
+  anns_d               code=40203 抱歉，您没有接口(anns_d)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。
+  announcement_d       code=40101 请指定正确的接口名
+  major_news           OK rows=800 fields=title,pub_time,src,url
+  cctv_news            code=40203 抱歉，您没有接口(cctv_news)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。
+  report_rc            OK rows=5000 fields=ts_code,name,report_date,report_title,report_type,classify,org_name,author_name,quarter,op_rt,op_pr,tp,np,eps
+  irm_qa_sh            code=40203 抱歉，您没有接口(irm_qa_sh)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。
+  news_sentiment       code=40101 请指定正确的接口名
+  stock_news           code=40101 请指定正确的接口名
+  announcement         code=40101 请指定正确的接口名
+
+=== E) 单次调用延迟 (10 次 daily) ===
+  延迟 ms: [4660, 1610, 1463, 1239, 1301, 1215, 2469, 1554, 1299, 1252]
+  中位 1463ms  均值 1806ms -> 约 0 次/秒
+
+[exited with code 0]

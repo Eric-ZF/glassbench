@@ -1,0 +1,11 @@
+  report_rc 默认字段                               rows=68 fields=ts_code,name,report_date,report_title,report_type,classify,org_name,author_name,quarter,op_rt,op_pr,tp,np,eps,pe,rd,roe,ev_ebitda,rating,max_price,min_price
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "report_type": "点评", "classify": "一般报告", "org_name": "招商证券", "author_name": "陈书慧,刘成", "quarter": "2027Q4", "op_rt": 19682800.0, "op_pr": null, "tp": 13371400.0, "np": 9637300.0, "eps": 76.96, "pe": 18.8, "rd": null, "roe": 32.5, "ev_ebitda": 13.2, "rating": "强烈推荐", "max_price": null, "min_price": null}
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "report_type": "点评", "classify": "一般报告", "org_name": "招商证券", "author_name": "陈书慧,刘成", "quarter": "2026Q4", "op_rt": 18741700.0, "op_pr": null, "tp": 12769400.0, "np": 9203400.0, "eps": 73.49, "pe": 19.7, "rd": null, "roe": 34.0, "ev_ebitda": 13.8, "rating": "强烈推荐", "max_price": null, "min_price": null}
+  report_rc 显式请求 rating/目标价                    rows=68 fields=ts_code,name,report_date,report_title,org_name,quarter,rating,max_price,min_price,eps,pe,roe,ev_ebitda,op_rt,op_pr,tp,np
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "org_name": "招商证券", "quarter": "2027Q4", "rating": "强烈推荐", "max_price": null, "min_price": null, "eps": 76.96, "pe": 18.8, "roe": 32.5, "ev_ebitda": 13.2, "op_rt": 19682800.0, "op_pr": null, "tp": 13371400.0, "np": 9637300.0}
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "org_name": "招商证券", "quarter": "2026Q4", "rating": "强烈推荐", "max_price": null, "min_price": null, "eps": 73.49, "pe": 19.7, "roe": 34.0, "ev_ebitda": 13.8, "op_rt": 18741700.0, "op_pr": null, "tp": 12769400.0, "np": 9203400.0}
+
+=== major_news 单次条数上限 (加窄日期区间) ===
+  major_news 20251120..20251121 -> rows=800
+  major_news 20251120..20251125 -> rows=800
+  major_news 20251120..20251128 -> rows=800

@@ -1,0 +1,15 @@
+=== daily_basic: 单日 vs 日期区间 ===
+  daily_basic trade_date=20251125                rows=1 fields(18)
+       {"ts_code": "600519.SH", "trade_date": "20251125", "pe_ttm": 20.0949, "pb": 7.0374, "total_mv": 180909216.61, "circ_mv": 180909216.61}
+       trade_date 范围: 20251125 .. 20251125
+  daily_basic start=20251120 end=20251128        rows=7 fields(18)
+       {"ts_code": "600519.SH", "trade_date": "20251128", "pe_ttm": 20.1763, "pb": 7.0659, "total_mv": 181641794.6858, "circ_mv": 181641794.6858}
+       trade_date 范围: 20251120 .. 20251128
+  daily_basic start=20250101 end=20251128        rows=220 fields(18)
+       {"ts_code": "600519.SH", "trade_date": "20251128", "pe_ttm": 20.1763, "pb": 7.0659, "total_mv": 181641794.6858, "circ_mv": 181641794.6858}
+       trade_date 范围: 20250102 .. 20251128
+
+=== daily_basic 无 ts_code + 日期区间 (全市场?) ===
+  daily_basic 全市场 start=end=20251125             rows=5438 fields(18)
+       {"ts_code": "600172.SH", "trade_date": "20251125", "pe_ttm": null, "pb": 9.1873, "total_mv": 907134.0354, "circ_mv": 802764.8668}
+       trade_date 范围: 20251125 .. 20251125

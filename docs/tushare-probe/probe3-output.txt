@@ -1,0 +1,17 @@
+=== research_report (文档化的券商研报接口, 带摘要) ===
+  research_report ts_code=600519.SH            code=40203 抱歉，您没有接口(research_report)访问权限，权限的具体详情访问：https://tushare.pro/document/1
+  research_report ts_code + 日期区间               code=40203 抱歉，您没有接口(research_report)访问权限，权限的具体详情访问：https://tushare.pro/document/1
+  research_report 全市场 + 日期区间                   code=40203 抱歉，您没有接口(research_report)访问权限，权限的具体详情访问：https://tushare.pro/document/1
+
+=== report_rc (券商盈利预测, 之前测到的那个) ===
+  report_rc ts_code=600519.SH                  rows=5000 fields=ts_code,name,report_date,report_title,report_type,classify,org_name,author_name,quarter,op_rt,op_pr,tp,np,eps,pe,rd
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20261129", "report_title": "贵州茅台重大事项点评：分红超额兑现，改革持续深化", "report_type": "点评", "classify": "一般报告", "org_name": "华创证券", "author_name": "欧阳予,田晨曦,张慧,王培培", "quarter": "2028Q4", "op_rt": 19406300.0, "op_pr": 12777600.0, "tp": 12766600.0, "np": 9230200.0, "eps": 73.84}
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20261129", "report_title": "贵州茅台重大事项点评：分红超额兑现，改革持续深化", "report_type": "点评", "classify": "一般报告", "org_name": "华创证券", "author_name": "欧阳予,田晨曦,张慧,王培培", "quarter": "2027Q4", "op_rt": 18619600.0, "op_pr": 12244100.0, "tp": 12236600.0, "np": 8847000.0, "eps": 70.77}
+  report_rc ts_code + 日期区间                     rows=68 fields=ts_code,name,report_date,report_title,report_type,classify,org_name,author_name,quarter,op_rt,op_pr,tp,np,eps,pe,rd
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "report_type": "点评", "classify": "一般报告", "org_name": "招商证券", "author_name": "陈书慧,刘成", "quarter": "2027Q4", "op_rt": 19682800.0, "op_pr": null, "tp": 13371400.0, "np": 9637300.0, "eps": 76.96}
+       {"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "report_type": "点评", "classify": "一般报告", "org_name": "招商证券", "author_name": "陈书慧,刘成", "quarter": "2026Q4", "op_rt": 18741700.0, "op_pr": null, "tp": 12769400.0, "np": 9203400.0, "eps": 73.49}
+
+=== major_news (已购权限) 带日期区间 ===
+  major_news 日期区间                              rows=800 fields=title,pub_time,src,url
+       {"title": "零跑董事长回应一汽入股：正在探讨，不放弃主导权", "pub_time": "2025-11-27 23:58:13", "src": "凤凰财经", "url": "https://finance.ifeng.com/c/8oe06Sjm0Sk"}
+       {"title": "银轮股份拟1.3亿元收购深蓝股份55%股权 加码热管理产业链赛道|速读公告", "pub_time": "2025-11-27 23:50:01", "src": "财联社", "url": "https://www.cls.cn/detail/2213302"}

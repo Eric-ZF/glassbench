@@ -1,0 +1,24 @@
+# Raw Tushare probe output
+
+This directory is the raw evidence behind [`../tushare-field-map.md`](../tushare-field-map.md),
+recorded on **2026-12-01** against `https://api.tushare.pro` with the account in the
+repo's `.env` (ticker `600519.SH`). `probe1-output.txt` and `probe2-output.txt` are
+sections 1–2 of the committed probe script `backend/tools/tushare_probe.py` (it
+reproduces both in one run); `probe3-output.txt` sweeps `research_report` / `report_rc`
+/ `major_news` (source `probe3-source.py`, which reads the token from the
+`TUSHARE_TOKEN` environment variable); `probe4b-output.txt` shows `report_rc` with the
+default field set versus an explicit `fields` request and the `major_news` 800-row cap
+(source `probe4b-source.py`); `probe5-output.txt` shows which rows survive a cap
+(source `probe5-source.py`); `probe6-output.txt` measures `daily_basic` with a single
+`trade_date` versus a `start_date`/`end_date` window (source `probe6-source.py`); and
+`probe7-output.txt` measures `report_rc`'s field count under a capped (5000-row) and an
+uncapped (68-row) response plus the `major_news` cap (source `probe7-source.py`, added in
+the fix round). Every file contains field names, sample rows and API messages only — the
+token is never printed and does not appear in any of them. To re-run: the probe script
+with `TUSHARE_TOKEN=<token> python3 -I backend/tools/tushare_probe.py`, probe 3 with
+`TUSHARE_TOKEN=<token> python3 -I docs/tushare-probe/probe3-source.py`, and probes 4b, 5,
+6 and 7 with `python3 -I docs/tushare-probe/probe4b-source.py` (and the same for the
+others) — those four read the repo's `.env` themselves. The only change made to the
+copied sources is the `.env` path, which now resolves relative to the repo root instead
+of the absolute `/projects/glassbench/.env`; everything else is byte-identical to the
+scripts that produced the outputs.
