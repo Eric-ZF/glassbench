@@ -51,6 +51,7 @@ spec 暗示、但各任务的测试容易漏掉的五类输入/失败模式。**
 |---|---|
 | `backend/deskapp/tushare_symbols.py` | 标的规范化：`.SH`/`.SZ`/`.HK`/美股 → Tushare 的 `ts_code` |
 | `backend/deskapp/tushare_client.py` | HTTP 调用、错误码映射、限流退避、磁盘缓存 |
+| `backend/deskapp/tushare_indicators.py` | 13 个技术指标的名字与用法说明（镜像引擎 yahoo vendor 的函数内字典） |
 | `backend/deskapp/tushare_market.py` | `get_tushare_stock`、`get_tushare_indicators`（含时点复权） |
 | `backend/deskapp/tushare_statements.py` | 三大报表 + 财务指标（含公告日过滤） |
 | `backend/deskapp/tushare_news.py` | 公告与新闻 |
@@ -383,6 +384,23 @@ Expected: `ImportError: cannot import name 'tushare_market'`
   复用同一个库，两个数据源的指标口径才一致。
   **注意列名**：Tushare 的字段是 `vol` 不是 `volume`，而 `stockstats.wrap()` 只把列名转小写、**不会**把 `vol` 认成 `volume`
   → 喂进去之前必须把 `vol` 重命名成 `volume`，否则 `vwma`/`mfi` 会算错
+- **指标名与用法说明放在 `backend/deskapp/tushare_indicators.py`**（模块级 dict，13 项）。
+  ⚠️ **这份文案是镜像引擎的 yahoo vendor**（`TradingAgents/.../vendors/yahoo/market.py` 里函数内部的
+  `best_ind_params`）——它是**函数局部变量，外部导入不到**，所以只能自己带一份。
+  docstring 里写明来源与"引擎改了文案这里要跟着改"。
+  **必须带**：引擎的工具 docstring 只说了"每次调一个指标"，各指标怎么用（"Apply 70/30 thresholds..."）
+  只出现在 vendor 输出的末尾段落里。少了它，A 股 run 的分析师读到的提示就比美股 run 少——
+  这是 prompt 层面的不受控变量，而这个项目恰恰在意 prompt 的可比性
+- **输出结构与 yahoo 版一致**：
+  ```
+  ## {indicator} values from {before} to {end_date}:
+
+  {date}: {value}
+  ...
+
+  {用法说明}
+  ```
+  不在名单里的指标 → `ValueError`，消息与引擎那份一致
 - **按自然日逐日列出**，非交易日标 `"N/A: Not a trading day (weekend or holiday)"`（照 yahoo 路径的做法）
 - 返回同 `get_tushare_stock` 的表格格式
 
