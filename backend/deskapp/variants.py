@@ -36,7 +36,7 @@ VARIANTS = {
     "edgar_valuation": {"label": "EDGAR statements + valuation", "detail": "Treatment of the valuation test: statements as filed plus market cap and multiples as of the run date, served by the engine's sec_edgar vendor (fork branch desk/edgar-valuation)"},
     "units_labeled": {"label": "Units labeled", "detail": "Yahoo's dividend yield and debt to equity are percentages; the fundamentals snapshot prints them with their unit (for example Debt to Equity: 78.4% (0.78x)), the fix proposed upstream"},
     "pit_valuation": {"label": "+ EDGAR as filed", "detail": "Past dates only: statements as they were filed (engine's sec_edgar vendor, v0.5.0+) plus Desk's point-in-time valuation block from SEC filings"},
-    "tushare_cn": {"label": "Tushare A 股", "detail": "行情、三大报表、财务指标和新闻走 Tushare（中国版端点）；新闻为券商研报与市场快讯，不含交易所公告（该账号无公告接口权限）。仅适用于 A 股标的（.SH/.SZ）；美股标的请用默认变体。"},
+    "tushare_cn": {"label": "Tushare A 股", "detail": "行情、三大报表、财务指标和新闻走 Tushare（中国版端点）；新闻为券商研报与市场快讯，不含交易所公告（该账号无公告接口权限）。仅适用于 A 股标的（.SH/.SZ/.SS）；美股标的请用默认变体。"},
 }
 
 # (text in the current engine, text before commit a4acd8a). Checked against the engine at install.
