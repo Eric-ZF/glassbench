@@ -152,9 +152,11 @@ def engine_config(depth: int, deep_model: str, quick_model: str, memory_log_path
         deep_think_llm=deep_model,
         quick_think_llm=quick_model,
         backend_url=None,
-        # MiniMax's reasoning models spend much of the budget on thinking, and the
-        # budget is shared with the answer; at 8192 some turns ended with the
-        # answer cut short. The other providers write their answer directly.
+        # MiniMax's reasoning models spend much of the budget on thinking and the
+        # budget is shared with the answer. Measured: at 8192 the market analyst's
+        # report came back at 523 characters, and at 32768 the same run with the
+        # same models produced 22022 — the budget, not the vendor, was cutting the
+        # answer short. The other providers write their answer directly.
         max_tokens=32768 if provider in ("minimax", "minimax-cn") else 8192,
         llm_max_retries=4,
         max_debate_rounds=depth,
