@@ -209,11 +209,12 @@ query is **not** cut off at 5000: 2025-01-01..2025-11-30 returned 685 rows and
 2024-01-01..2025-11-30 returned 1569, both with `report_date` inside the
 requested window — the window is honoured and the rows outside it are simply
 not returned. Always pass a date window, and split it further if a response
-comes back at the cap. `major_news` has a **hard cap of 800 rows**: a 2-day
-window, a 9-day window and an 11-month window all returned exactly 800 rows,
-and in the three windows whose timestamps were printed every returned row fell
-in a single 13-hour stretch on 2025-11-27 (11:01:00–23:58:13) — the cap keeps
-the **newest** rows, so widening the window does not recover older news.
+comes back at the cap. `major_news` has a **hard cap of 800 rows**: a 2-day, a
+6-day, a 9-day, a 34-day and an 11-month window all returned exactly 800 rows,
+and in the three windows whose timestamps were printed (9-day, 34-day,
+11-month) every returned row fell in a single 13-hour stretch on 2025-11-27
+(11:01:00–23:58:13) — the cap keeps the **newest** rows, so widening the window
+does not recover older news.
 
 A US ticker behaves cleanly: `daily` for `NVDA` → `code=0, msg='', 0 rows`;
 `stock_basic` for `NVDA` → `code=0, msg=''` (no error, no exception).
