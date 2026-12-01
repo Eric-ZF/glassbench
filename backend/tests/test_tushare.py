@@ -14,6 +14,11 @@ The market vendor adjusts prices with the factor in force on the as-of date, nev
 today's factor: a dividend paid later rewrites the whole historical price series, and
 using today's factor would hand the analyst a price that did not exist on the run date.
 Its tests use hand-made daily bars and adjustment factors instead of the network.
+
+The statement vendor serves a report only once it was announced: a quarter's figures
+become knowable on the announcement date, not at the period end, so every row is
+filtered on the announcement date and every figure printed carries it. Its tests use
+hand-made report rows instead of the network.
 """
 
 from __future__ import annotations
@@ -28,7 +33,13 @@ from unittest import mock
 
 import requests
 
-from deskapp import tushare_client, tushare_indicators, tushare_market, tushare_symbols
+from deskapp import (
+    tushare_client,
+    tushare_indicators,
+    tushare_market,
+    tushare_statements,
+    tushare_symbols,
+)
 from tradingagents.dataflows.errors import (
     NoMarketDataError,
     VendorNotConfiguredError,
@@ -250,8 +261,13 @@ class TushareClientCalls(unittest.TestCase):
         self.assertEqual(tushare_client.clamp_as_of(tomorrow), date.today().isoformat())
 
     def test_clamp_as_of_defaults_to_today(self):
-        """clamp_as_of(None) is today's date."""
-        self.assertEqual(tushare_client.clamp_as_of(None), date.today().isoformat())
+        """clamp_as_of(None) is today's date.
+
+        Both sides read the same day: the vendor's clock is pinned here, so a run
+        that crosses midnight cannot make the answer change halfway through.
+        """
+        with mock.patch.object(tushare_client, "date", _FixedClock):
+            self.assertEqual(tushare_client.clamp_as_of(None), FIXED_TODAY.isoformat())
 
     def test_a_missing_token_is_not_configured(self):
         """Without a token the vendor is not configured, and nothing is sent."""
@@ -672,6 +688,332 @@ class TushareIndicators(unittest.TestCase):
         asked = [params for name, params, _ in fake.calls if name == "daily"]
         start = datetime.strptime(asked[0]["start_date"], "%Y%m%d").date()
         self.assertGreaterEqual((date(2024, 6, 10) - start).days, 365)
+
+
+class _FakeStatements:
+    """A stand-in for the Tushare client: canned rows per interface, keyed by period.
+
+    The statements are asked for one report period at a time, so the fake answers
+    a request with the rows whose ``end_date`` is the period asked for. It ignores
+    the window it is given, which is what makes the vendor's own filtering the
+    only thing standing between the answer and a figure the analyst could not have
+    seen on the run date.
+    """
+
+    def __init__(self, income=(), balancesheet=(), cashflow=(), daily_basic=(), fina_indicator=()):
+        self.rows = {
+            "income": [dict(row) for row in income],
+            "balancesheet": [dict(row) for row in balancesheet],
+            "cashflow": [dict(row) for row in cashflow],
+            "daily_basic": [dict(row) for row in daily_basic],
+            "fina_indicator": [dict(row) for row in fina_indicator],
+        }
+        self.calls = []
+
+    def call(self, api_name, params, fields=""):
+        self.calls.append((api_name, dict(params), fields))
+        rows = self.rows.get(api_name, [])
+        period = params.get("period")
+        if period is not None:
+            rows = [row for row in rows if row.get("end_date") == period]
+        return [dict(row) for row in rows]
+
+
+def _report_row(end_date, ann_date, **values):
+    """One statement or indicator row, shaped like Tushare's: amounts in yuan."""
+    row = {"ts_code": "600519.SH", "ann_date": ann_date, "end_date": end_date}
+    row.update(values)
+    return row
+
+
+def _daily_basic_row(trade_date, **values):
+    """One daily_basic row, shaped like Tushare's: market cap in 万元, shares in 万股."""
+    row = {"ts_code": "600519.SH", "trade_date": trade_date}
+    row.update(values)
+    return row
+
+
+def _statement_line(text, period_end):
+    """The line of a statement table that belongs to one report period."""
+    for line in text.splitlines():
+        if line.startswith(period_end + ","):
+            return line
+    raise AssertionError(f"no line for the report period {period_end} in:\n{text}")
+
+
+class TushareStatements(unittest.TestCase):
+    """The statement vendor serves only the reports that were announced by the as-of date."""
+
+    def _income(self, fake, symbol="600519.SH", freq="quarterly", as_of="2024-06-10"):
+        """The rendered income statement, with the fake client standing in for the network."""
+        with mock.patch.object(tushare_statements, "_client", return_value=fake):
+            return tushare_statements.get_tushare_income_statement(symbol, freq, as_of)
+
+    def test_a_period_not_announced_by_the_as_of_date_is_invisible(self):
+        """A quarter announced after the as-of date must not appear.
+
+        The report is for a period that ended before the as-of date, so only the
+        announcement date keeps it out: the vendor asked for that period and the
+        answer carried the row.
+        """
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240813", revenue=91_093_762_553.97),
+            _report_row("20231231", "20240403", revenue=174_144_069_958.25),
+        ])
+        text = self._income(fake)
+        self.assertNotIn("2024-03-31", text)
+        self.assertIn("2023-12-31", text)
+
+    def test_a_period_announced_before_the_as_of_date_is_visible(self):
+        """A quarter announced on or before the as-of date appears."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        text = self._income(fake)
+        self.assertIn("2024-03-31", text)
+        self.assertIn("51943", text)
+
+    def test_a_report_announced_on_the_as_of_date_is_visible(self):
+        """The announcement date is inclusive: a report announced that day was knowable."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240610", revenue=51_943_450_583.77),
+        ])
+        text = self._income(fake, as_of="2024-06-10")
+        self.assertIn("2024-03-31", text)
+        self.assertIn("2024-06-10", _statement_line(text, "2024-03-31"))
+
+    def test_each_figure_carries_its_announcement_date(self):
+        """Every printed figure shows the date it was announced, so a reader can judge vintage."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        text = self._income(fake)
+        self.assertIn("Period End,Announced,", text)
+        line = _statement_line(text, "2024-03-31")
+        self.assertEqual(line.split(",")[1], "2024-04-30")
+
+    def test_the_latest_period_wins(self):
+        """When several rows cover one period, the most recently announced wins."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+            _report_row("20240331", "20240520", revenue=52_000_000_000.00),
+        ])
+        text = self._income(fake)
+        self.assertIn("52000", text)
+        self.assertNotIn("51943", text)
+
+    def test_an_as_of_date_in_the_future_is_clamped_to_today(self):
+        """A future as-of must not pull in a not-yet-announced period."""
+        today = FIXED_TODAY
+        tomorrow = today + timedelta(days=1)
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+            # The same period, revised and announced tomorrow: not knowable today.
+            _report_row("20240331", tomorrow.strftime("%Y%m%d"), revenue=52_000_000_000.00),
+        ])
+        with mock.patch.object(tushare_client, "date", _FixedClock):
+            text = self._income(fake, as_of=tomorrow.isoformat())
+        self.assertIn(f"on or before {today.isoformat()}", text)
+        self.assertNotIn("52000", text)
+        self.assertIn("51943", text)
+
+    def test_a_symbol_tushare_does_not_know_has_no_rows(self):
+        """Empty result -> NoMarketDataError, not an empty string."""
+        fake = _FakeStatements(income=[])
+        with self.assertRaises(NoMarketDataError):
+            self._income(fake, symbol="999999.SH")
+
+    def test_the_amounts_are_printed_in_millions(self):
+        """The analyst reads the US path in millions; this path must be on the same scale."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        text = self._income(fake)
+        self.assertIn("CNY in millions", text)
+        # The cell is the amount in millions, not the amount in yuan.
+        self.assertEqual(_statement_line(text, "2024-03-31").split(",")[2], "51943")
+        self.assertNotIn("51943450583", text)
+
+    def test_the_table_says_the_amounts_are_year_to_date_cumulative(self):
+        """A Tushare quarter is not a US quarter: the table must say which it is."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        self.assertIn("year-to-date cumulative", self._income(fake))
+
+    def test_the_table_shows_five_report_periods(self):
+        """The Yahoo path shows about five quarters; this path must be on the same scale."""
+        fake = _FakeStatements(income=[
+            _report_row(end, ann, revenue=1_000_000_000.0)
+            for end, ann in (
+                ("20240331", "20240430"),
+                ("20231231", "20240403"),
+                ("20230930", "20231030"),
+                ("20230630", "20230813"),
+                ("20230331", "20230430"),
+                ("20221231", "20230403"),
+            )
+        ])
+        text = self._income(fake)
+        rows = [line for line in text.splitlines() if line[:4].isdigit()]
+        self.assertEqual(len(rows), 5)
+        # The sixth period is never asked for.
+        self.assertNotIn("2022-12-31", text)
+
+    def test_a_duplicate_row_is_printed_once(self):
+        """Tushare answers some period queries with the same row twice."""
+        row = _report_row("20240331", "20240430", revenue=51_943_450_583.77)
+        fake = _FakeStatements(income=[row, dict(row)])
+        text = self._income(fake)
+        self.assertEqual(text.count("2024-03-31"), 1)
+
+    def test_the_request_asks_for_the_columns_the_vendor_reads(self):
+        """The field list is the request's contract, so its spelling is pinned here."""
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        self._income(fake)
+        asked = {name: fields for name, _, fields in fake.calls}
+        self.assertEqual(
+            asked["income"],
+            "ts_code,ann_date,end_date,revenue,operate_profit,total_profit,n_income,n_income_attr_p",
+        )
+
+    def test_the_request_carries_the_tushare_spelling_of_the_symbol(self):
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        self._income(fake, symbol="600519.sh")
+        for _, params, _ in fake.calls:
+            self.assertEqual(params["ts_code"], "600519.SH")
+
+    def test_the_annual_frequency_asks_only_for_the_year_ends(self):
+        """The engine asks for a frequency; the annual one must not answer with quarters."""
+        fake = _FakeStatements(income=[
+            _report_row("20231231", "20240403", revenue=174_144_069_958.25),
+        ])
+        text = self._income(fake, freq="annual")
+        for _, params, _ in fake.calls:
+            self.assertTrue(params["period"].endswith("1231"), params)
+        self.assertIn("2023-12-31", text)
+
+    def test_the_balance_sheet_and_the_cash_flow_use_their_own_interfaces(self):
+        """Each statement reads the interface that carries its line items."""
+        fake = _FakeStatements(
+            balancesheet=[_report_row("20240331", "20240430", total_assets=304_738_184_929.86)],
+            cashflow=[_report_row("20240331", "20240430", n_cashflow_act=38_196_802_155.27)],
+        )
+        with mock.patch.object(tushare_statements, "_client", return_value=fake):
+            balance = tushare_statements.get_tushare_balance_sheet("600519.SH", "quarterly", "2024-06-10")
+            cash = tushare_statements.get_tushare_cashflow("600519.SH", "quarterly", "2024-06-10")
+        asked = {name for name, _, _ in fake.calls}
+        self.assertEqual(asked, {"balancesheet", "cashflow"})
+        self.assertIn("304738", balance)
+        self.assertIn("38197", cash)
+
+
+class TushareFundamentals(unittest.TestCase):
+    """The fundamentals vendor serves the market snapshot of the as-of date and the latest report."""
+
+    def _fundamentals(self, fake, symbol="600519.SH", as_of="2024-06-10"):
+        """The rendered fundamentals, with the fake client standing in for the network."""
+        with mock.patch.object(tushare_statements, "_client", return_value=fake):
+            return tushare_statements.get_tushare_fundamentals(symbol, as_of)
+
+    def test_the_market_snapshot_is_the_last_trading_day_on_or_before_the_as_of_date(self):
+        """The snapshot is the one the analyst could have seen on the run date."""
+        fake = _FakeStatements(daily_basic=[
+            _daily_basic_row("20240610", pe_ttm=20.0949),
+            _daily_basic_row("20240611", pe_ttm=99.1234),
+        ])
+        text = self._fundamentals(fake)
+        self.assertIn("20.09", text)
+        self.assertNotIn("99.12", text)
+
+    def test_the_market_snapshot_is_fetched_in_one_call(self):
+        """A call takes about 1.5 seconds, so a day-by-day walk would take minutes."""
+        fake = _FakeStatements(daily_basic=[_daily_basic_row("20240610", pe_ttm=20.0949)])
+        self._fundamentals(fake)
+        asked = [name for name, _, _ in fake.calls if name == "daily_basic"]
+        self.assertEqual(len(asked), 1)
+
+    def test_the_window_of_the_market_snapshot_ends_on_the_as_of_date(self):
+        """A window that runs past the as-of date would fetch a snapshot from the future."""
+        fake = _FakeStatements(daily_basic=[_daily_basic_row("20240610", pe_ttm=20.0949)])
+        self._fundamentals(fake)
+        asked = [params for name, params, _ in fake.calls if name == "daily_basic"]
+        self.assertEqual(asked[0]["end_date"], "20240610")
+
+    def test_the_market_cap_is_converted_to_the_main_currency_unit(self):
+        """Tushare's total_mv is in 万元; the Yahoo path gives the main currency unit."""
+        fake = _FakeStatements(daily_basic=[_daily_basic_row("20240610", total_mv=180909216.61)])
+        text = self._fundamentals(fake)
+        self.assertIn("1809092166100 CNY", text)
+
+    def test_the_share_count_is_converted_to_shares(self):
+        """Tushare's total_share is in 万股."""
+        fake = _FakeStatements(daily_basic=[_daily_basic_row("20240610", total_share=125227.0215)])
+        text = self._fundamentals(fake)
+        self.assertIn("1252270215 shares", text)
+
+    def test_the_gross_margin_is_the_percentage_not_the_amount(self):
+        """gross_margin is an amount in yuan; grossprofit_margin is the percentage.
+
+        The two names differ by one word, and printing the amount as a margin
+        would hand the analyst a gross margin of 117 billion percent.
+        """
+        fake = _FakeStatements(fina_indicator=[
+            _report_row("20240331", "20240430",
+                        gross_margin=117269735582.09, grossprofit_margin=91.29),
+        ])
+        text = self._fundamentals(fake)
+        self.assertIn("91.29%", text)
+        self.assertNotIn("117269735582.09", text)
+
+    def test_the_reported_fundamentals_carry_the_announcement_date(self):
+        """The reported figures are knowable only from the day they were announced."""
+        fake = _FakeStatements(fina_indicator=[
+            _report_row("20240331", "20240430", roe=30.41, grossprofit_margin=91.29),
+        ])
+        text = self._fundamentals(fake)
+        self.assertIn("(announced 2024-04-30)", text)
+        self.assertIn("30.41%", text)
+
+    def test_a_report_announced_after_the_as_of_date_is_not_used(self):
+        """The latest report the analyst could have seen wins over a later announcement."""
+        fake = _FakeStatements(fina_indicator=[
+            _report_row("20240331", "20240813", roe=88.88),
+            _report_row("20231231", "20240403", roe=11.11),
+        ])
+        text = self._fundamentals(fake)
+        self.assertNotIn("88.88", text)
+        self.assertIn("11.11%", text)
+
+    def test_the_latest_report_period_wins(self):
+        """The newest report the analyst could have seen is the one that answers."""
+        fake = _FakeStatements(fina_indicator=[
+            _report_row("20231231", "20240403", roe=11.11),
+            _report_row("20240331", "20240430", roe=30.41),
+        ])
+        text = self._fundamentals(fake)
+        self.assertIn("30.41%", text)
+        self.assertNotIn("11.11", text)
+
+    def test_the_latest_announcement_of_a_period_wins(self):
+        """A report revised after its first announcement: the later one is the current version."""
+        fake = _FakeStatements(fina_indicator=[
+            _report_row("20240331", "20240430", roe=30.41),
+            _report_row("20240331", "20240520", roe=33.33),
+        ])
+        text = self._fundamentals(fake)
+        self.assertIn("33.33%", text)
+        self.assertNotIn("30.41", text)
+
+    def test_a_symbol_tushare_does_not_know_has_no_fundamentals(self):
+        """Empty result -> NoMarketDataError, not an empty string."""
+        fake = _FakeStatements()
+        with self.assertRaises(NoMarketDataError):
+            self._fundamentals(fake, symbol="999999.SH")
 
 
 if __name__ == "__main__":
