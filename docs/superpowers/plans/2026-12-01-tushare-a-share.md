@@ -492,8 +492,18 @@ Expected: `ImportError: cannot import name 'tushare_statements'`
 - **去重**：P0 实测 `cashflow period=20250930` 返回 2 行完全相同的数据。渲染前按整行字段元组去重
 - 同一 `end_date` 有多行时，取 `ann_date` 最大的一行（最近公告的版本）
 - 输出的每一行都带 `Period End | Announced | <指标列>`，**公告日必须在表里**（Review Focus #2 的落点）
+- **输出格式与引擎的 SEC EDGAR 版一致**（`vendors/sec_edgar.py` 的 `_statement()`）——分析师读的是同一份结构：
+  ```
+  # {Title} for {ts_code} ({freq}), CNY in millions unless the row says otherwise
+  # Tushare {api_name} announced on or before {as_of_date}, at the values announced then
+
+  {label},{period},{period},...
+  {label},{value},{value},...
+  ```
+  金额**按百万元计**（元 ÷ 1e6），与美股路径的 "USD in millions" 同量级——**不要用亿元**，
+  否则 A 股和美股的数字量级不同，跨市场比较时分析师要多做一次心算
+  数字是**纯数字**（不带千分位逗号——那会把 CSV 字段切开），照 SEC 版 `f"{value:.0f}"` 的做法
 - 指标列：从映射表里挑该接口最核心的若干列（`income` 取 `revenue`/`operate_profit`/`total_profit`/`n_income`/`n_income_attr_p`；`balancesheet` 取 `total_assets`/`total_liab`/`total_hldr_eqy_exc_min_int`/`money_cap`；`cashflow` 取 `n_cashflow_act`/`n_cashflow_inv_act`/`n_cash_flows_fnc_act`/`c_fr_sale_sg`）。**以映射表的真实字段名为准**
-- **单位**：A 股报表单位是**元**。输出时换算并标注（`total_assets` 等按 1e8 折算成"亿元"并写明），否则分析师会拿它跟美股的"美元"混着看
 - 无行 → `NoMarketDataError`
 
 - [ ] **Step 4: 实现 `get_tushare_fundamentals()`**
@@ -508,7 +518,10 @@ Expected: `ImportError: cannot import name 'tushare_statements'`
 - 输出照 `vendors/yahoo/fundamentals.py` 的 `fields` 列表风格：`("Label", value)` 逐行渲染
 - **同样带公告日**：`fina_indicator` 的数值必须带 `ann_date`
 - **未来函数防护**：`daily_basic` 按 `as_of_date` 取那一天的快照（不是今天）；`as_of_date` 在未来 → 用 `clamp_as_of()` clamp 到今天
-- **单位必须换算并标注**：`total_mv`/`circ_mv` 是**万元**（茅台实测 180909216.61 万元 = 1809.09 亿），换算成**亿元**；`total_share` 是**万股**
+- **单位必须换算并标注**：`total_mv`/`circ_mv` 是**万元**（茅台实测 180909216.61 万元 = 1809.09 亿），
+  换算成**主币种单位**（×10000 得元）并标 `CNY`——与 Yahoo 路径同口径（它给的是主币种单位 + 货币代码），
+  这样同一个数字在两个 provider 下含义一致；`total_share` 是**万股**，换算成股
+  ⚠️ 别用"亿元"：Yahoo 路径给的是主币种单位，混用会让跨市场比较失去可比性
 
 - [ ] **Step 5: 运行测试确认通过**
 
