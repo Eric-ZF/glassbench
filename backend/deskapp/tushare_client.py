@@ -3,8 +3,10 @@
 Every call to Tushare goes through this module, so the engine sees one error
 taxonomy instead of vendor-specific failures: a missing or rejected token is
 ``VendorNotConfiguredError``, a throttled or failed request is
-``VendorUnavailableError``, and a blank symbol is ``NoMarketDataError``. The
-token never appears in a message.
+``VendorUnavailableError``, and a blank symbol is ``NoMarketDataError``. An
+answer that leaves out a column the caller asked for is a failure as well: a
+row with a hole in it reads as a zero. The token never appears in a message,
+not even when the server echoes it back.
 
 The client also owns the two things every vendor function would otherwise
 repeat: pacing the calls so the account stays under its limit, and caching the
@@ -81,7 +83,9 @@ class TushareClient:
 
     def call(self, api_name: str, params: dict, fields: str = "") -> list[dict]:
         """POST one Tushare call; returns rows as dicts keyed by the response's field names.
-        Raises NoMarketDataError / VendorUnavailableError / VendorNotConfiguredError."""
+        Raises NoMarketDataError / VendorUnavailableError / VendorNotConfiguredError.
+        A response that does not carry every requested field is an error, not a
+        row with a missing value."""
         self._reject_a_blank_symbol(params)
         rows = self._fetch(api_name, params, fields)
         return self._split_if_capped(api_name, params, fields, rows)
@@ -99,17 +103,26 @@ class TushareClient:
         try:
             payload = self._post(api_name, params, fields)
         except requests.RequestException as exc:
-            raise VendorUnavailableError(f"Tushare request failed for {api_name}: {exc}") from exc
+            raise VendorUnavailableError(
+                self._scrub(f"Tushare request failed for {api_name}: {exc}")
+            ) from exc
         code, msg = _code_and_msg(payload)
         if code != 0:
-            raise _error_for(code, msg, api_name)
-        data = payload.get("data") or {}
-        response_fields = list(data.get("fields") or [])
-        items = data.get("items") or []
+            raise _error_for(code, self._scrub(msg), api_name)
+        response_fields, items = _read_data(payload, api_name)
         rows = _rows_from(response_fields, items, api_name)
-        # Only a whole answer is worth keeping: an empty one, a truncated one
-        # (at the row cap) or one missing a column would serve a wrong answer later.
-        if rows and not _at_the_cap(api_name, len(items)) and _covers(response_fields, fields):
+        # A row that lost a column must not be served as a plain success: the
+        # caller would read the missing value as a zero. An answer with no rows
+        # is not malformed, it is empty, and stays empty.
+        missing = _requested_fields(fields) - set(response_fields)
+        if missing and rows:
+            raise VendorUnavailableError(
+                f"Tushare answered {api_name} without the requested column(s) "
+                f"{', '.join(sorted(missing))}: the answer would be short"
+            )
+        # Only a whole answer is worth keeping: an empty one or a truncated one
+        # (at the row cap) would serve a wrong answer later.
+        if rows and not _at_the_cap(api_name, len(items)):
             self._write_cache(api_name, params, fields, response_fields, items)
         return rows
 
@@ -131,6 +144,17 @@ class TushareClient:
             if wait > 0:
                 time.sleep(wait)
         self._last_request = time.monotonic()
+
+    def _scrub(self, text: str) -> str:
+        """The text with the token taken out of it.
+
+        The client never puts the token in a message itself, but the server
+        echoes whatever it likes and the router logs a vendor error at
+        WARNING: a message that carried the key would put it in the log.
+        """
+        if not self._token:
+            return text
+        return text.replace(self._token, "***")
 
     # --- the cache ---------------------------------------------------------------------
     def _cache_path(self, api_name: str, params: dict, fields: str) -> Path | None:
@@ -256,6 +280,32 @@ def _at_the_cap(api_name: str, rows: int) -> bool:
     """Whether the answer is as long as the interface's row cap allows."""
     cap = ROW_CAPS.get(api_name)
     return cap is not None and rows >= cap
+
+
+def _read_data(payload: dict, api_name: str) -> tuple[list, list]:
+    """The field names and the rows of an answer, or an error if it cannot be read.
+
+    A payload that is not shaped like a Tushare answer is a failed answer, not
+    a crash: it must reach the router as one of the engine's vendor errors.
+    """
+    data = payload.get("data")
+    if data is None:
+        return [], []
+    if not isinstance(data, dict):
+        raise _unreadable(api_name)
+    fields = data.get("fields")
+    items = data.get("items")
+    if (fields is not None and not isinstance(fields, list)) or (
+            items is not None and not isinstance(items, list)):
+        raise _unreadable(api_name)
+    return list(fields or []), list(items or [])
+
+
+def _unreadable(api_name: str) -> VendorUnavailableError:
+    """The error for an answer the client cannot make sense of."""
+    return VendorUnavailableError(
+        f"Tushare answered {api_name} with an unreadable payload: the answer could not be read"
+    )
 
 
 def _rows_from(fields: list, items: list, api_name: str) -> list[dict]:

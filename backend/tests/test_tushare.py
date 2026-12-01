@@ -156,6 +156,33 @@ class TushareClientCalls(unittest.TestCase):
         with self.assertRaises(VendorUnavailableError):
             client.call("daily", {"ts_code": "600519.SH"})
 
+    def test_a_response_without_a_requested_column_raises(self):
+        """A column the caller asked for and the server did not send is an error.
+
+        The row would arrive with a hole in it, and the caller would read the
+        missing value as a zero.
+        """
+        client, _ = _client([_payload(["ts_code"], [["600519.SH"]])])
+        with self.assertRaises(VendorUnavailableError) as caught:
+            client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
+        self.assertIn("close", str(caught.exception))
+
+    def test_a_response_with_more_columns_than_asked_is_accepted(self):
+        """Extra columns are not a defect: the answer carries what was asked for."""
+        client, _ = _client([_payload(["ts_code", "close", "vol"], [["600519.SH", "1500.0", "100"]])])
+        rows = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
+        self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0", "vol": "100"}])
+
+    def test_a_payload_that_cannot_be_read_raises(self):
+        """An answer that is not shaped like a Tushare answer is a vendor failure.
+
+        It must not escape as an AttributeError: the router only knows the
+        engine's three vendor errors.
+        """
+        client, _ = _client([{"code": 0, "msg": "ok", "data": ["not", "an", "answer"]}])
+        with self.assertRaises(VendorUnavailableError):
+            client.call("daily", {"ts_code": "600519.SH"})
+
     def test_rows_are_cached_and_a_second_call_makes_no_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
@@ -176,16 +203,22 @@ class TushareClientCalls(unittest.TestCase):
 
     def test_the_cache_key_separates_different_field_lists(self):
         """Same params, different field list -> two transport calls.
-        The rows carry different columns, so one cache entry cannot serve both."""
+
+        The rows carry different columns, so one cache entry cannot serve both.
+        The server answers with the same columns both times, so the cache key
+        alone has to keep the two calls apart.
+        """
         with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "name"], [["600519.SH", "贵州茅台"]]),
-                                         _payload(["ts_code", "rating"], [["600519.SH", "强烈推荐"]])],
+            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
+                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
                                         cache_dir=Path(tmp))
-            first = client.call("report_rc", {"ts_code": "600519.SH"}, fields="ts_code,name")
-            second = client.call("report_rc", {"ts_code": "600519.SH"}, fields="ts_code,rating")
+            first = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code")
+            second = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
+            cached = list(Path(tmp).glob("daily-*.json"))
         self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(first, [{"ts_code": "600519.SH", "name": "贵州茅台"}])
-        self.assertEqual(second, [{"ts_code": "600519.SH", "rating": "强烈推荐"}])
+        self.assertEqual(len(cached), 2, "one cache file per field list")
+        self.assertEqual(first, [{"ts_code": "600519.SH", "close": "1500.0"}])
+        self.assertEqual(second, [{"ts_code": "600519.SH", "close": "1500.0"}])
 
     def test_a_response_at_the_row_cap_is_fetched_in_split_windows(self):
         """A capped response is re-queried in half-windows and the rows merged.
@@ -248,17 +281,36 @@ class TushareClientCalls(unittest.TestCase):
             client.call("daily", {"ts_code": "600519.SH"})
         self.assertNotIn("dummy-key-abc123", str(caught.exception))
 
+    def test_a_server_message_that_echoes_the_token_is_scrubbed(self):
+        """The token must not reach the log even when the server sends it back.
+
+        The router logs a vendor error at WARNING, so the message is a place
+        the key could escape.
+        """
+        client, _ = _client([_error(99999, "token dummy-key-abc123 is wrong")],
+                            token="dummy-key-abc123")
+        with self.assertRaises(VendorUnavailableError) as caught:
+            client.call("daily", {"ts_code": "600519.SH"})
+        self.assertNotIn("dummy-key-abc123", str(caught.exception))
+        self.assertIn("***", str(caught.exception))
+
     def test_an_empty_cache_file_is_fetched_again(self):
         """An empty cache entry is a miss: a failed fetch must not poison the cache forever."""
         with tempfile.TemporaryDirectory() as tmp:
             client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
+                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
                                          _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
                                         cache_dir=Path(tmp))
             client.call("daily", {"ts_code": "600519.SH"})
             cached = next(Path(tmp).glob("daily-*.json"))
             cached.write_text("", encoding="utf-8")
             rows = client.call("daily", {"ts_code": "600519.SH"})
-        self.assertEqual(len(transport.calls), 2)
+            self.assertEqual(len(transport.calls), 2)
+            # an entry that holds no rows is empty as well
+            cached.write_text(json.dumps({"fields": ["ts_code", "close"], "items": []}),
+                              encoding="utf-8")
+            rows = client.call("daily", {"ts_code": "600519.SH"})
+            self.assertEqual(len(transport.calls), 3)
         self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
 
     def test_a_cached_file_missing_a_column_is_fetched_again(self):
@@ -271,6 +323,25 @@ class TushareClientCalls(unittest.TestCase):
             cached = next(Path(tmp).glob("daily-*.json"))
             entry = json.loads(cached.read_text(encoding="utf-8"))
             entry["fields"] = ["ts_code"]
+            entry["items"] = [["600519.SH"]]
+            cached.write_text(json.dumps(entry), encoding="utf-8")
+            rows = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
+
+    def test_a_cached_file_with_a_short_row_is_fetched_again(self):
+        """A cache entry whose row lost a value is a miss, not an answer with a hole.
+
+        The entry still names every column the caller asked for, so only the
+        row's own length can tell that it is broken.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
+                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
+                                        cache_dir=Path(tmp))
+            client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
+            cached = next(Path(tmp).glob("daily-*.json"))
+            entry = json.loads(cached.read_text(encoding="utf-8"))
             entry["items"] = [["600519.SH"]]
             cached.write_text(json.dumps(entry), encoding="utf-8")
             rows = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
