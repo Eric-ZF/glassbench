@@ -12,8 +12,8 @@ Two rules carry the point-in-time correctness of this vendor:
   than served. An empty answer becomes the engine's "no data" sentinel and the
   analyst reports the data as unavailable; a stale price is simply believed.
 
-The units are the vendor's own, not the engine's: Tushare's ``vol`` is in 手
-(lots of a hundred shares) where the Yahoo path's ``Volume`` is in shares, so
+The units are the vendor's own, not the engine's: Tushare's ``vol`` is in lots
+(a lot is a hundred shares) where the Yahoo path's ``Volume`` is in shares, so
 the volume is converted and the units are stated in the table. The analyst
 reads the two providers side by side.
 """
@@ -51,13 +51,13 @@ INDICATOR_HISTORY_DAYS = 400
 
 # The columns this vendor reads. Asking for them pins the answer's shape, and
 # the client turns a response that is missing one into an error rather than a
-# row with a hole in it. Tushare's ``amount`` (turnover, in 千元) is not among
-# them: the engine's table has no turnover column, and a column the Yahoo run
-# does not have is one more thing for the analyst to read differently.
+# row with a hole in it. Tushare's ``amount`` (turnover, in thousand yuan) is
+# not among them: the engine's table has no turnover column, and a column the
+# Yahoo run does not have is one more thing for the analyst to read differently.
 DAILY_FIELDS = "ts_code,trade_date,open,high,low,close,vol"
 ADJ_FACTOR_FIELDS = "ts_code,trade_date,adj_factor"
 
-# Tushare counts volume in 手; one 手 is a hundred shares.
+# Tushare counts volume in lots; one lot is a hundred shares.
 SHARES_PER_LOT = 100
 
 

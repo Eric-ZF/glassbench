@@ -354,6 +354,19 @@ class TushareClientCalls(unittest.TestCase):
         self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
 
 
+# The day the vendor's clock is fixed to. A test that pins "today" cannot have
+# its answer changed halfway through by a run that crosses midnight.
+FIXED_TODAY = date(2024, 6, 10)
+
+
+class _FixedClock(date):
+    """A stand-in for the date class whose ``today`` is the day the test chose."""
+
+    @classmethod
+    def today(cls):
+        return FIXED_TODAY
+
+
 class _FakeMarket:
     """A stand-in for the Tushare client: canned rows per interface, recorded calls."""
 
@@ -372,7 +385,7 @@ class _FakeMarket:
 
 
 def _bar(trade_date, close, vol=1000.0):
-    """One daily bar, shaped like Tushare's: prices in 元, volume in 手."""
+    """One daily bar, shaped like Tushare's: prices in yuan, volume in lots."""
     close = float(close)
     return {
         "ts_code": "600519.SH",
@@ -475,17 +488,39 @@ class TushareMarket(unittest.TestCase):
 
     def test_an_as_of_date_in_the_future_is_clamped_to_today(self):
         """Asking for tomorrow must not fetch tomorrow's factor."""
-        today = date.today()
+        today = FIXED_TODAY
         tomorrow = today + timedelta(days=1)
         fake = _FakeMarket(
             daily=[_bar(today.strftime("%Y%m%d"), 100.0)],
             factors=[_factor(today.strftime("%Y%m%d"), 1.0), _factor(tomorrow.strftime("%Y%m%d"), 1.5)],
         )
-        table = _table(self._stock(fake, start=today.isoformat(), end=tomorrow.isoformat()))
+        # The vendor reads "today" from the clock; the clock is pinned here, so
+        # a run that crosses midnight cannot change the answer.
+        with mock.patch.object(tushare_client, "date", _FixedClock):
+            table = _table(self._stock(fake, start=today.isoformat(), end=tomorrow.isoformat()))
         # Tomorrow's factor is not in force today: the price is the traded one.
         self.assertEqual(table[today.isoformat()]["Close"], "100.0")
         for _, params, _ in fake.calls:
             self.assertEqual(params["end_date"], today.strftime("%Y%m%d"))
+
+    def test_a_bar_dated_after_the_as_of_date_is_not_in_the_table(self):
+        """A vendor that answers past the window must not put a later bar in the table.
+
+        The fake client ignores the requested window, so the guard that keeps a
+        later bar out of the price table is the only thing standing between the
+        answer and a price the analyst could not have seen on the run date.
+        """
+        fake = _FakeMarket(
+            daily=[_bar("20240603", 100.0), _bar("20240610", 80.0), _bar("20240620", 60.0)],
+            factors=[_factor("20240603", 1.0), _factor("20240610", 1.25), _factor("20240620", 1.25)],
+        )
+        text = self._stock(fake)
+        table = _table(text)
+        # The 2024-06-20 bar is after the as-of date (2024-06-10): it is not in
+        # the table, and the table says it has two records.
+        self.assertNotIn("2024-06-20", table)
+        self.assertEqual(sorted(table), ["2024-06-03", "2024-06-10"])
+        self.assertIn("# Total records: 2", text)
 
     def test_a_symbol_tushare_does_not_know_has_no_rows(self):
         """Empty result -> NoMarketDataError, not an empty string."""
@@ -494,7 +529,7 @@ class TushareMarket(unittest.TestCase):
             self._stock(fake, symbol="999999.SH")
 
     def test_the_volume_is_reported_in_shares(self):
-        """Tushare's vol is in 手; the column the analyst reads next to Yahoo's is in shares."""
+        """Tushare's vol is in lots; the column the analyst reads next to Yahoo's is in shares."""
         fake = _FakeMarket(daily=[_bar("20240603", 100.0, vol=23211.21)],
                            factors=[_factor("20240603", 1.0)])
         table = _table(self._stock(fake))
@@ -514,6 +549,18 @@ class TushareMarket(unittest.TestCase):
         for _, params, _ in fake.calls:
             self.assertEqual(params["ts_code"], "600519.SH")
 
+    def test_the_request_asks_for_the_columns_the_vendor_reads(self):
+        """The field list is the request's contract, so its spelling is pinned here.
+
+        A typo in it would only show up live, as the client turning the short
+        answer into a vendor error.
+        """
+        fake = _FakeMarket(daily=[_bar("20240603", 100.0)], factors=[_factor("20240603", 1.0)])
+        self._stock(fake)
+        asked = {name: fields for name, _, fields in fake.calls}
+        self.assertEqual(asked["daily"], "ts_code,trade_date,open,high,low,close,vol")
+        self.assertEqual(asked["adj_factor"], "ts_code,trade_date,adj_factor")
+
     def test_a_frame_whose_last_row_is_far_behind_the_as_of_date_is_refused(self):
         """A stale price is believed; an empty answer becomes the engine's no-data signal."""
         fake = _FakeMarket(daily=[_bar("20240501", 100.0)], factors=[_factor("20240501", 1.0)])
@@ -526,6 +573,19 @@ class TushareMarket(unittest.TestCase):
         fake = _FakeMarket(daily=[_bar("20240208", 100.0)], factors=[_factor("20240208", 1.0)])
         text = self._stock(fake, start="2024-02-08", end="2024-02-19")
         self.assertIn("2024-02-08", text)
+
+    def test_a_frame_nineteen_days_behind_the_as_of_date_is_still_fresh(self):
+        """The staleness window is twenty days, so a frame nineteen days old is fresh."""
+        fake = _FakeMarket(daily=[_bar("20240522", 100.0)], factors=[_factor("20240522", 1.0)])
+        text = self._stock(fake, start="2024-05-22", end="2024-06-10")
+        self.assertIn("2024-05-22", text)
+
+    def test_a_frame_twentyone_days_behind_the_as_of_date_is_refused(self):
+        """Twenty-one days behind the as-of date is outside the window: the frame is stale."""
+        fake = _FakeMarket(daily=[_bar("20240520", 100.0)], factors=[_factor("20240520", 1.0)])
+        with self.assertRaises(NoMarketDataError) as caught:
+            self._stock(fake, start="2024-05-20", end="2024-06-10")
+        self.assertIn("stale", str(caught.exception))
 
 
 class TushareIndicators(unittest.TestCase):
@@ -584,6 +644,23 @@ class TushareIndicators(unittest.TestCase):
         text = self._indicators(fake)
         value = float(text.split("2024-06-10: ")[1].splitlines()[0])
         self.assertLess(value, 100.0)
+
+    def test_an_as_of_date_in_the_future_is_clamped_to_today_on_the_indicator_path(self):
+        """Asking for tomorrow must not fetch tomorrow's bar on this path either."""
+        today = FIXED_TODAY
+        tomorrow = today + timedelta(days=1)
+        fake = _FakeMarket(
+            daily=_weekday_bars(today, 40) + [_bar(tomorrow.strftime("%Y%m%d"), 60.0)],
+            factors=_weekday_factors(today, 40) + [_factor(tomorrow.strftime("%Y%m%d"), 2.0)],
+        )
+        with mock.patch.object(tushare_client, "date", _FixedClock):
+            text = self._indicators(fake, as_of=tomorrow.isoformat())
+        # The window ends today, so tomorrow's bar and factor are never asked for.
+        for _, params, _ in fake.calls:
+            self.assertEqual(params["end_date"], today.strftime("%Y%m%d"))
+        # And the answer stops at today: tomorrow is not one of its days.
+        self.assertIn("## close_10_ema values from 2024-05-11 to 2024-06-10:", text)
+        self.assertNotIn("2024-06-11:", text)
 
     def test_a_long_average_is_computed_even_for_a_short_window(self):
         """A 200-day SMA needs its own history; the window the caller asked for is not all of it."""
