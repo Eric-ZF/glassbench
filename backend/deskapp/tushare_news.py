@@ -46,8 +46,10 @@ REPORT_RC_FIELDS = (
 MAJOR_NEWS_FIELDS = "title,pub_time,src,url"
 
 # The headline feed answers at most this many headlines per call and keeps the
-# newest ones, so a window with more news than that is served from its newest
-# headlines only. The client owns the cap; the vendor reads it from there.
+# newest ones. The client owns the cap: it splits a window that comes back at
+# the cap and merges the halves, and refuses to serve an answer it could not
+# fetch whole. So the rows that reach the vendor are the whole window, and the
+# vendor never has to claim that headlines are missing -- it cannot know it.
 MAJOR_NEWS_CAP = ROW_CAPS["major_news"]
 
 # Tushare's forecast amounts are in 万元. The analyst reads the same scale as
@@ -67,34 +69,50 @@ def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
     today: a run must not read a report published after it. The research
     reports come first, because they are about the instrument; the headlines
     are the market's, and the answer says which is which.
+
+    The headlines are fetched only when the reports leave room for them: a
+    capped headline window costs the client several calls to split and merge,
+    and the answer would be the same without them.
     """
     ts_code = tushare_symbol(symbol)
     as_of = _parse_date(clamp_as_of(end_date))
     start = _parse_date(start_date)
+    limit = get_config().get("news_article_limit", DEFAULT_NEWS_LIMIT)
     client = _client()
     reports = _research_reports(client, ts_code, start, as_of)
-    try:
-        headlines, note = _headlines(client, start, as_of)
-    except VendorUnavailableError:
-        # The headlines are a supplement to the research reports, so a feed that
-        # could not be served whole is noted instead of taking the reports down
-        # with it.
-        headlines, note = [], (
-            "The market headlines were not available: the headline feed could not be "
-            "served whole.\n"
+    headlines: list[str] = []
+    note = ""
+    failure: VendorUnavailableError | None = None
+    if limit > 0 and len(reports) >= limit:
+        # The reports fill the limit on their own, so the headlines would not be
+        # in the answer. Asking for them would cost the calls a capped window
+        # needs to be split into, for an answer that would be the same. (A limit
+        # of zero shows nothing at all, so the feed is still asked.)
+        note = (
+            "The market headlines were not fetched: the research reports already fill "
+            f"the limit of {limit} entries.\n"
         )
+    else:
+        try:
+            headlines = [
+                _render_headline(row, ts_code)
+                for row in _headlines(client, start, as_of)
+            ]
+        except VendorUnavailableError as exc:
+            # The headlines are a supplement to the research reports, so a feed that
+            # could not be served whole is noted instead of taking the reports down
+            # with it.
+            failure = exc
+            note = (
+                "The market headlines were not available: the headline feed could not be "
+                f"served whole ({exc}).\n"
+            )
     if not reports and not headlines:
-        raise NoMarketDataError(
-            symbol,
-            ts_code,
-            f"tushare returned no news for {ts_code} between {start.isoformat()} "
-            f"and {as_of.isoformat()}",
-        )
-    limit = get_config().get("news_article_limit", DEFAULT_NEWS_LIMIT)
-    entries = (reports + [_render_headline(row, ts_code) for row in headlines])[:limit]
+        raise NoMarketDataError(symbol, ts_code, _no_news_detail(ts_code, start, as_of, failure))
+    entries = (reports + headlines)[:limit]
     hidden = len(reports) + len(headlines) - len(entries)
     return _answer(
-        f"## {ts_code} News, from {start_date} to {end_date}:",
+        f"## {_label(symbol, ts_code)} News, from {start_date} to {end_date}:",
         entries,
         hidden,
         limit,
@@ -118,7 +136,7 @@ def get_tushare_global_news(
         limit = config.get("global_news_article_limit", DEFAULT_GLOBAL_LIMIT)
     as_of = _parse_date(clamp_as_of(as_of_date))
     start = as_of - timedelta(days=look_back_days)
-    rows, note = _headlines(_client(), start, as_of)
+    rows = _headlines(_client(), start, as_of)
     if not rows:
         return f"No global news found between {start.isoformat()} and {as_of.isoformat()}\n"
     entries = [_render_headline(row) for row in rows[:limit]]
@@ -128,7 +146,6 @@ def get_tushare_global_news(
         entries,
         hidden,
         limit,
-        note,
     )
 
 
@@ -159,15 +176,17 @@ def _research_reports(
     return [_render_report(group) for group in _group_reports(visible)]
 
 
-def _headlines(client: TushareClient, start: date, as_of: date) -> tuple[list[dict], str]:
-    """The market-wide headlines published in the window, and a note when they are not whole.
+def _headlines(client: TushareClient, start: date, as_of: date) -> list[dict]:
+    """The market-wide headlines published in the window.
 
     The feed carries no ticker, so its headlines are the market's rather than
     the instrument's. It answers at most ``MAJOR_NEWS_CAP`` headlines per call
     and keeps the newest ones; the client splits a window that comes back at
     the cap and merges the halves, and refuses to serve an answer it could not
-    fetch whole, so a window whose days are themselves at the cap comes back
-    as a vendor error rather than as a short answer.
+    fetch whole. So the rows that come back are the whole window: a window
+    whose days are themselves at the cap comes back as a vendor error rather
+    than as a short answer, and the vendor never has to say that headlines are
+    missing -- it cannot know that any are.
     """
     rows = client.call(
         "major_news",
@@ -180,14 +199,7 @@ def _headlines(client: TushareClient, start: date, as_of: date) -> tuple[list[di
     dated = sorted(
         ((_pub_time(row), row) for row in rows), key=lambda pair: pair[0], reverse=True
     )
-    visible = [row for when, row in dated if _in_window(when.date(), start, as_of)]
-    note = ""
-    if len(rows) >= MAJOR_NEWS_CAP:
-        note = (
-            f"The headline feed answers at most {MAJOR_NEWS_CAP} headlines per call and "
-            f"keeps the newest ones, so older headlines in this window may be missing.\n"
-        )
-    return visible, note
+    return [row for when, row in dated if _in_window(when.date(), start, as_of)]
 
 
 def _group_reports(rows: list[dict]) -> list[list[dict]]:
@@ -251,9 +263,38 @@ def _render_headline(row: dict, subject: str | None = None) -> str:
     return f"### {title} (source: {src})\n{_pub_time(row).date().isoformat()} | {where}\n\n"
 
 
-def _answer(header: str, entries: list[str], hidden: int, limit: int, note: str) -> str:
+def _answer(header: str, entries: list[str], hidden: int, limit: int, note: str = "") -> str:
     """The answer: the header, the entries, and what was left out of them."""
     return f"{header}\n\n{''.join(entries)}{_truncation_note(hidden, limit)}{note}"
+
+
+def _label(symbol: str, ts_code: str) -> str:
+    """How the header names the instrument: the code, and the ticker it answers.
+
+    The analyst asked about a ticker and the answer is about a ts_code. When
+    the two differ the header says which ticker the code is the answer to, the
+    way the market vendor names its table (see tushare_market.py).
+    """
+    asked = symbol.strip()
+    return ts_code if ts_code == asked else f"{ts_code} (from {asked})"
+
+
+def _no_news_detail(
+    ts_code: str, start: date, as_of: date, failure: VendorUnavailableError | None
+) -> str:
+    """Why there is no news: an absence, or a feed that could not be served.
+
+    The two are different facts. A feed that failed is not an absence of news,
+    and the error says which one it is, the way the market vendor's stale-frame
+    error says why it refused the frame.
+    """
+    window = f"between {start.isoformat()} and {as_of.isoformat()}"
+    if failure is None:
+        return f"tushare returned no news for {ts_code} {window}"
+    return (
+        f"the research-report feed returned no report for {ts_code} {window}, and the "
+        f"headline feed could not be served whole: {failure}"
+    )
 
 
 def _truncation_note(hidden: int, limit: int) -> str:

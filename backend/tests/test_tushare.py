@@ -1239,11 +1239,42 @@ class TushareNews(unittest.TestCase):
         self.assertIn("### 贵州茅台：新起点，目标理性进取 (source: 招商证券)", text)
         self.assertIn("2025-11-30", text)
 
+    def test_the_header_names_the_ticker_the_caller_passed(self):
+        """The analyst asked about a ticker; the header says which ticker the code answers."""
+        fake = _FakeNews(report_rc=[_report_rc_row("20251130", "贵州茅台")])
+        text = self._news(fake, symbol="600519.sh")
+        self.assertIn("## 600519.SH (from 600519.sh) News, from 2025-11-01 to 2025-11-30:", text)
+        # And a ticker that already is the code is not repeated.
+        text = self._news(fake, symbol="600519.SH")
+        self.assertIn("## 600519.SH News, from 2025-11-01 to 2025-11-30:", text)
+
     def test_no_rows_raises_no_market_data(self):
         """Empty result -> NoMarketDataError, not an empty string."""
         fake = _FakeNews()
         with self.assertRaises(NoMarketDataError):
             self._news(fake)
+
+    def test_an_empty_window_with_a_failed_headline_feed_says_the_feed_failed(self):
+        """No reports and a feed that could not be served is not an absence of news.
+
+        The analyst would read "no news" as a fact about the instrument, but
+        the truth is that a feed failed, so the reason is carried into the
+        error, the way the market vendor's stale-frame error carries its own.
+        """
+        fake = _FakeNews(report_rc=[], unavailable=["major_news"])
+        with self.assertRaises(NoMarketDataError) as caught:
+            self._news(fake)
+        detail = str(caught.exception)
+        self.assertIn("could not be served whole", detail)
+        # And it does not read as a plain absence of news.
+        self.assertNotIn("returned no news", detail)
+
+    def test_an_empty_window_with_a_served_feed_reads_as_an_absence(self):
+        """Both feeds answered and neither had anything: that is a fact about the instrument."""
+        fake = _FakeNews(report_rc=[], major_news=[])
+        with self.assertRaises(NoMarketDataError) as caught:
+            self._news(fake)
+        self.assertIn("returned no news", str(caught.exception))
 
     def test_one_report_is_one_entry_however_many_quarters_it_covers(self):
         """A report arrives as one row per forecast quarter; it is one entry."""
@@ -1256,6 +1287,37 @@ class TushareNews(unittest.TestCase):
         # Both forecast quarters are in it: the report is not split into two.
         self.assertIn("2027Q4", text)
         self.assertIn("2026Q4", text)
+
+    def test_a_second_broker_on_the_same_day_is_a_second_entry(self):
+        """Two brokers publishing on one day are two reports, even under one title."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "贵州茅台：新起点", org_name="招商证券"),
+            _report_rc_row("20251130", "贵州茅台：新起点", org_name="中信证券"),
+        ])
+        text = self._news(fake)
+        self.assertEqual(text.count("### "), 2)
+        self.assertIn("### 贵州茅台：新起点 (source: 招商证券)", text)
+        self.assertIn("### 贵州茅台：新起点 (source: 中信证券)", text)
+
+    def test_a_second_title_from_the_same_broker_is_a_second_entry(self):
+        """One broker publishing two reports on one day is two reports."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "研报甲"),
+            _report_rc_row("20251130", "研报乙"),
+        ])
+        text = self._news(fake)
+        self.assertEqual(text.count("### "), 2)
+        self.assertIn("### 研报甲 (source: 招商证券)", text)
+        self.assertIn("### 研报乙 (source: 招商证券)", text)
+
+    def test_the_same_title_on_another_day_is_a_second_entry(self):
+        """The report's date is part of what makes it a report."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251129", "贵州茅台：新起点"),
+            _report_rc_row("20251130", "贵州茅台：新起点"),
+        ])
+        text = self._news(fake)
+        self.assertEqual(text.count("### "), 2)
 
     def test_the_forecast_amounts_are_printed_in_millions(self):
         """Tushare's forecast amounts are in 万元; the analyst reads them in millions."""
@@ -1321,6 +1383,24 @@ class TushareNews(unittest.TestCase):
         self.assertEqual(text.count("### "), 2)
         self.assertIn("3 more news entries were not shown", text)
 
+    def test_the_headlines_are_not_fetched_when_the_reports_fill_the_limit(self):
+        """The reports fill the limit on their own, so the headlines are not worth a call.
+
+        A capped headline window costs the client several calls to split and
+        merge, and the answer would be the same without them.
+        """
+        fake = _FakeNews(
+            report_rc=[_report_rc_row(f"202511{day:02d}", f"研报{day}") for day in range(1, 6)],
+            major_news=[_major_news_row("2025-11-30 09:00:00", "市场头条")],
+        )
+        with mock.patch.object(tushare_news, "get_config", return_value={"news_article_limit": 2}):
+            text = self._news(fake)
+        asked = [name for name, _, _ in fake.calls]
+        self.assertNotIn("major_news", asked)
+        self.assertEqual(text.count("### "), 2)
+        # And the answer says the headlines are absent, not that there were none.
+        self.assertIn("The market headlines were not fetched", text)
+
     def test_a_future_window_ends_on_the_as_of_date(self):
         """Asking for tomorrow must not fetch tomorrow's report."""
         today = FIXED_TODAY
@@ -1353,6 +1433,30 @@ class TushareNews(unittest.TestCase):
         text = self._news(fake)
         self.assertIn("贵州茅台", text)
         self.assertIn("The market headlines were not available", text)
+
+    def test_a_whole_feed_is_not_reported_as_truncated(self):
+        """The client splits a capped window and merges the halves: the answer is whole.
+
+        A window of 800 headlines comes back whole, so the answer must not
+        claim that older headlines may be missing -- none are, and saying so
+        would be a falsehood about the feed.
+        """
+        fake = _FakeNews(
+            report_rc=[_report_rc_row("20251130", "贵州茅台")],
+            major_news=[_major_news_row("2025-11-30 09:00:00", f"头条{n}") for n in range(800)],
+        )
+        with mock.patch.object(tushare_news, "get_config", return_value={"news_article_limit": 1000}):
+            text = self._news(fake)
+        # Every headline is in the answer, and the answer says none is missing.
+        self.assertEqual(text.count("### "), 801)
+        self.assertNotIn("may be missing", text)
+        self.assertNotIn("at most 800", text)
+
+    def test_a_global_feed_that_cannot_be_served_whole_is_not_served_short(self):
+        """The client's raise is the honest signal: a cut feed is not served as if it were whole."""
+        fake = _FakeNews(major_news=[], unavailable=["major_news"])
+        with self.assertRaises(VendorUnavailableError):
+            self._global(fake, as_of="2025-11-30", look_back=7)
 
     def test_the_global_news_covers_the_look_back_window(self):
         """The window reaches back from the as-of date, and the rows are filtered on it."""
