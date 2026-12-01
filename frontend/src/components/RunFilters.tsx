@@ -22,7 +22,7 @@ export type Filters = {
 
 export const EMPTY_FILTERS: Filters = { query: "", rating: "all", status: "all", engine: "all", purpose: "all", quick: "all", deep: "all", analysts: [], dateFrom: "", dateTo: "" };
 
-export const VARIANT_LABELS: Record<string, string> = { prompt_pre1196: "Decisive wording", pit_valuation: "+ EDGAR as filed", edgar_statements: "EDGAR statements", edgar_valuation: "EDGAR statements + valuation" };
+export const VARIANT_LABELS: Record<string, string> = { prompt_pre1196: "Decisive wording", pit_valuation: "+ EDGAR as filed", edgar_statements: "EDGAR statements", edgar_valuation: "EDGAR statements + valuation", tushare_cn: "Tushare A 股" };
 
 // Which engine commits are the framework as released and which carry Glassbench's own changes. Filled from /api/meta.
 let ENGINE_BUILDS: Record<string, EngineBuild> = {};

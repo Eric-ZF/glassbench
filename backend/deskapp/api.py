@@ -75,6 +75,9 @@ class RunRequest(BaseModel):
     aihf_data: Literal["financial-datasets", "yahoo"] = "financial-datasets"
     # Vibe-Trading runs: engine="vibe_trading", its investment committee (default) or one research agent.
     vt_mode: Literal["committee", "single"] = "committee"
+    # The framework variant this run uses ("" is the stock framework). A run with no variant of its own
+    # on an A-share ticker takes the Tushare path; see _run_variant.
+    variant: str = ""
 
     @field_validator("tickers")
     @classmethod
@@ -129,8 +132,24 @@ def list_frameworks():
 
 
 # --- runs -------------------------------------------------------------------
+# An A-share ticker ends in .SH (Shanghai) or .SZ (Shenzhen). A run on one with no variant of its
+# own takes the Tushare path: its prices, statements, indicators and reports come from the vendor
+# that serves A-share data.
+A_SHARE_SUFFIXES = (".SH", ".SZ")
+TUSHARE_VARIANT = "tushare_cn"
+
+
+def _run_variant(ticker: str, requested: str) -> str:
+    """The variant one run uses: the one the caller named, or the A-share path for an A-share ticker."""
+    if requested:
+        return requested
+    return TUSHARE_VARIANT if ticker.upper().endswith(A_SHARE_SUFFIXES) else ""
+
+
 @app.post("/api/runs")
 def create_runs(req: RunRequest):
+    if req.variant not in VARIANTS:
+        raise HTTPException(400, f"Unknown variant '{req.variant}'")
     if req.engine == AIHF_ENGINE:
         return _create_aihf_runs(req)
     if req.engine == VT_ENGINE:
@@ -144,7 +163,8 @@ def create_runs(req: RunRequest):
         raise HTTPException(400, f"{provider['key']} is missing. Put it in .env at the repository root, then restart Glassbench.")
     if not req.deep_model.strip() or not req.quick_model.strip():
         raise HTTPException(400, "Both model ids are required: the quick model reads and debates, the deep model decides.")
-    ids = [manager.submit(t, req.trade_date, req.analysts, req.depth, req.deep_model.strip(), req.quick_model.strip(), provider=req.provider)
+    ids = [manager.submit(t, req.trade_date, req.analysts, req.depth, req.deep_model.strip(), req.quick_model.strip(),
+                          provider=req.provider, variant=_run_variant(t, req.variant))
            for t in req.tickers]
     return {"run_ids": ids}
 

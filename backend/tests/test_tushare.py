@@ -41,6 +41,7 @@ from pathlib import Path
 from unittest import mock
 
 import requests
+from fastapi import HTTPException
 
 from deskapp import (
     tushare_client,
@@ -1527,6 +1528,19 @@ class TushareWiring(unittest.TestCase):
         # The run path takes the same id: ensure_available refuses an unknown one.
         ensure_available("tushare_cn")
 
+    def test_the_variant_detail_names_what_the_vendor_serves(self):
+        """The detail names the news the vendor serves: broker research reports and headlines.
+
+        The account has no permission for the announcement interface, so a detail that
+        promised 公告 would be a false statement about every A-share run that reads it.
+        """
+        from deskapp.variants import VARIANTS
+
+        detail = VARIANTS["tushare_cn"]["detail"]
+        self.assertIn("研报", detail)
+        self.assertIn("快讯", detail)
+        self.assertNotIn("公告走", detail)  # announcements are not served, so they are not claimed
+
     def test_the_variant_routes_every_tushare_method(self):
         """engine_config(variant="tushare_cn") names tushare for every method in TUSHARE_METHODS."""
         from deskapp.settings import engine_config
@@ -1599,6 +1613,63 @@ class TushareWiring(unittest.TestCase):
         finally:
             api.bus.loop = loop_before
         install.assert_called_once_with()
+
+
+class RunVariant(unittest.TestCase):
+    """A live run carries a variant: the one the request names, or the A-share path.
+
+    The desk starts one run per ticker, so each ticker is its own run and can carry its
+    own variant. The manager is a mock: no run starts, no key is read, no network is touched.
+    """
+
+    def setUp(self):
+        from deskapp import api
+
+        self.api = api
+        self.manager = mock.Mock()
+        self.manager.submit.side_effect = lambda *a, **k: f"run-{len(self.manager.submit.call_args_list)}"
+        manager_patch = mock.patch.object(api, "manager", self.manager)
+        manager_patch.start()
+        self.addCleanup(manager_patch.stop)
+        keys = mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"})
+        keys.start()
+        self.addCleanup(keys.stop)
+
+    def variants_asked_for(self, tickers, variant=""):
+        """The variants the manager was asked for, one per ticker."""
+        self.manager.submit.reset_mock()
+        self.api.create_runs(self.api.RunRequest(tickers=list(tickers), variant=variant))
+        return [call.kwargs.get("variant") for call in self.manager.submit.call_args_list]
+
+    def test_the_variant_the_request_names_reaches_the_manager(self):
+        """The run carries the variant the caller asked for."""
+        self.assertEqual(self.variants_asked_for(["AAPL", "600519.SH"], "tushare_cn"), ["tushare_cn", "tushare_cn"])
+
+    def test_a_named_variant_wins_over_the_a_share_default(self):
+        """A named variant is used whatever the ticker is; the default only fills a gap."""
+        self.assertEqual(self.variants_asked_for(["600519.SH"], "units_labeled"), ["units_labeled"])
+
+    def test_an_a_share_ticker_without_a_variant_gets_the_tushare_variant(self):
+        """A run on an A-share code with no variant of its own takes the Tushare path."""
+        self.assertEqual(self.variants_asked_for(["600519.SH", "000001.sz"]), ["tushare_cn", "tushare_cn"])
+
+    def test_a_us_ticker_without_a_variant_keeps_the_stock_framework(self):
+        """A US ticker with no variant runs as it always has."""
+        self.assertEqual(self.variants_asked_for(["AAPL", "NVDA"]), ["", ""])
+
+    def test_an_unknown_variant_is_refused_the_way_the_backtest_refuses_one(self):
+        """The run path refuses an unknown variant exactly like the backtest path does."""
+        with self.assertRaises(HTTPException) as run_error:
+            self.api.create_runs(self.api.RunRequest(tickers=["AAPL"], variant="no_such_variant"))
+        with mock.patch.object(self.api, "weekly_dates", return_value=["2024-01-05"]):
+            with self.assertRaises(HTTPException) as backtest_error:
+                self.api.create_backtest(self.api.BacktestRequest(
+                    name="t", tickers=["AAPL"], start="2024-01-05", end="2024-02-02", budget_usd=1.0,
+                    variant="no_such_variant"))
+        self.assertEqual(run_error.exception.status_code, 400)
+        self.assertEqual(run_error.exception.status_code, backtest_error.exception.status_code)
+        self.assertEqual(run_error.exception.detail, backtest_error.exception.detail)
+        self.manager.submit.assert_not_called()
 
 
 if __name__ == "__main__":
