@@ -545,7 +545,21 @@ git commit -m "Tushare vendor: filter statements by announcement date and label 
 
 **Interfaces:**
 - Consumes: `TushareClient.call()`、`tushare_symbol()`
-- Produces: `def get_tushare_news(symbol: str, end_date: str, start_date: str | None = None, limit: int = 1000) -> str`
+- Produces:
+  ```python
+  def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str
+  def get_tushare_global_news(as_of_date: str, look_back_days: int | None = None, limit: int | None = None) -> str
+  ```
+  ⚠️ **参数顺序必须与引擎的位置调用一致**：引擎是
+  `route_to_vendor("get_news", ticker, start_date, end_date)` 和
+  `route_to_vendor("get_global_news", as_of(...), look_back_days, limit)`
+  （见 `TradingAgents/tradingagents/agents/tools.py:191` 与 `:215`）。
+  写反了窗口会颠倒，而**不会报错**——是最难发现的那类错。
+
+  **`get_global_news` 为什么也要做**：新闻分析师**同时**调用 `get_news`（关于该标的）和
+  `get_global_news`（宏观面新闻）。若只换前者，A 股 run 的宏观新闻仍是美股头条，
+  分析师会拿到"关于中国白酒的研报 + 美股宏观头条"这种混源画面。
+  `get_global_news` 用 `major_news`（重点新闻）即可。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -590,10 +604,29 @@ Expected: `ImportError: cannot import name 'tushare_news'`
   每列标注自己的单位
 - **必须带日期区间**：`report_rc` 不带 `start_date`/`end_date` 会撞条数上限；加上区间后 600519.SH 一个月是 68 行
 - **日期过滤**：请求参数用 `end_date = as_of`，并且对返回行再按 `report_date <= as_of` 过滤一次（`as_of` 经 `clamp_as_of` 处理）。请求参数里的 `end_date` 和过滤用的 `as_of` 是同一个日期，别混用
-- 输出表格：`Date | Org | Title | Rating | Target | EPS`，标题截断到 200 字符
+- **输出格式与 yahoo 版一致**：
+  ```
+  ## {ticker} News, from {start_date} to {end_date}:
+
+  ### {title} (source: {org})
+  {日期 | 评级 | 目标价 | EPS}
+  ```
+  （照 `vendors/yahoo/news.py:124` 的 `## ... News, from ... to ...:` 抬头与 `:78` 的
+  `### {title} (source: {publisher})` 条目格式）
+- **一份研报多行**：同一份研报按预测报告期（`quarter`）分行（茅台 2027Q4/2026Q4 各一行）。
+  **按研报聚合**再渲染，否则 68 行会被当成 68 份研报
 - 最多 `limit` 条，超出截断但**必须在返回文本末尾写明**"还有 N 条未显示"（不静默截断）
 - 无行 → `NoMarketDataError`
 - 沪深公告（`anns_d`）与研报摘要（`research_report`）需另购这件事写进 `docs/tushare-a-share.md` 的覆盖缺口章节
+
+- [ ] **Step 3b: 实现 `get_tushare_global_news()`**
+
+- 只用 `major_news`（重点新闻，全市场，不按标的过滤），窗口是 `[as_of - look_back_days, as_of]`
+- `look_back_days` 为 None → 取配置里的默认值（引擎的 `global_news_lookback_days`），
+  `limit` 为 None → 同理（`global_news_article_limit`）；两者都要能从引擎配置读到
+- 输出格式照 yahoo 版（`vendors/yahoo/news.py:137` 的签名与抬头）
+- `major_news` 的单次上限是 **800 行**（实测硬上限）→ 客户端会二分日期窗口重查；
+  若窗口本身超过 800 行的量级，返回文本里要写明被截断了多少
 
 - [ ] **Step 4: 运行测试确认通过**
 
@@ -632,6 +665,7 @@ git commit -m "Tushare vendor: serve A-share announcements and news within the r
       "get_cashflow": get_tushare_cashflow,
       "get_income_statement": get_tushare_income_statement,
       "get_news": get_tushare_news,
+      "get_global_news": get_tushare_global_news,
   }
 
   def install_tushare_vendor() -> int:
@@ -676,7 +710,7 @@ run selects them through the ``tushare_cn`` variant's ``tool_vendors``.
 ```
 
 - `TUSHARE_METHODS` 按上面的接口块定义
-- `install_tushare_vendor()`：`from tradingagents.dataflows import router as interface`，然后对每个 method 做 `interface.VENDOR_METHODS.setdefault(method, {})["tushare"] = fn`；返回注册的条数（应为 7）
+- `install_tushare_vendor()`：`from tradingagents.dataflows import router as interface`，然后对每个 method 做 `interface.VENDOR_METHODS.setdefault(method, {})["tushare"] = fn`；返回注册的条数（应为 8）
 
 - [ ] **Step 4: 接线 settings / variants / api / .env.example**
 
