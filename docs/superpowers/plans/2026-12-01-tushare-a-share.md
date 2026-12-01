@@ -361,15 +361,27 @@ Expected: `ImportError: cannot import name 'tushare_market'`
 
 - `ts_code = tushare_symbol(symbol)`
 - 取 `daily`（`start_date`/`end_date` 转 `YYYYMMDD`），再取 `adj_factor`（同一区间）
-- **复权基准**：`adj_factor` 按交易日发布。取 **`ts <= end_date`（as-of）的最后一条**因子作为基准，把区间内所有价格乘以 `factor / factor_as_of`，得到"以 as-of 为基准的前复权价"
-- `as_of` 取 `end_date`；若 `end_date` 在未来，clamp 到今天（Review Focus #2）
+- **复权基准**：基准因子 = **as-of 当天或之前最近一个交易日**的 `adj_factor`（as-of 是非交易日就取它之前最近的那个）。
+  区间内每一天的价 = `close × factor(d) / factor_base`，即"以 as-of 为基准的前复权价"。
+  **绝不能用今天的因子去算历史价**——除权会改写历史价格，那是前视偏差。
+  注意：`adj_factor` 的 `start_date`/`end_date` 是**交易日区间**（与三大报表的公告日区间不同，别混）。
+- `as_of` 取 `end_date`；若 `end_date` 在未来，用 `clamp_as_of()` clamp 到今天（Review Focus #2）
 - 无行 → `raise NoMarketDataError(symbol, ts_code, "tushare daily returned no rows")`
+- **单位必须换算并标注**：Tushare 的 `vol` 是**手**（×100 得股）、`amount` 是**千元**（×1000 得元）。
+  Yahoo 路径给的是股和元——不同 provider 给同名列不同单位，分析师会直接混着看。输出成**股**和**元**，并标注单位
 - 返回 Markdown 表格字符串，列：`Date | Open | High | Low | Close | Volume | Amount`，按日期升序
 
 - [ ] **Step 4: 实现 `get_tushare_indicators()`**
 
-- 取 `look_back_days` 个自然日窗口的 `daily`（同样按 as-of 基准复权）
-- `indicator` 参数接受引擎会传来的取值（照 `vendors/yahoo/market.py` 的 `get_stock_stats_indicators_window` 支持的那些名字）
+- 取 `look_back_days` 个自然日窗口的 `daily`（同样按 as-of 基准复权、单位换算成股/元）
+- **`indicator` 支持的名字全集**（与 `vendors/yahoo/market.py` 的 `get_stock_stats_indicators_window` 一致）：
+  `close_50_sma` `close_200_sma` `close_10_ema` `macd` `macds` `macdh` `rsi` `boll` `boll_ub` `boll_lb` `atr` `vwma` `mfi`
+  不在名单里 → `ValueError`，消息与引擎里那份一致（`f"Indicator {indicator} is not supported. Please choose from: ..."`）
+- **用 `stockstats` 算，不要自己写公式**——引擎的 yahoo 路径用的就是它（`from stockstats import wrap`），
+  复用同一个库，两个数据源的指标口径才一致。
+  **注意列名**：Tushare 的字段是 `vol` 不是 `volume`，而 `stockstats.wrap()` 只把列名转小写、**不会**把 `vol` 认成 `volume`
+  → 喂进去之前必须把 `vol` 重命名成 `volume`，否则 `vwma`/`mfi` 会算错
+- **按自然日逐日列出**，非交易日标 `"N/A: Not a trading day (weekend or holiday)"`（照 yahoo 路径的做法）
 - 返回同 `get_tushare_stock` 的表格格式
 
 - [ ] **Step 5: 运行测试确认通过**
