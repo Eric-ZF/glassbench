@@ -301,6 +301,37 @@ class TushareClientCalls(unittest.TestCase):
             client.call("news", {"ts_code": "600519.SH"})
         self.assertIn("permission", str(caught.exception))
 
+    def test_a_quota_message_says_the_quota_and_not_a_missing_permission(self):
+        """40203 covers two failures; the message must not blame a permission.
+
+        The server tells them apart in the message text -- the quota case reads
+        "频率超限(40次/天)". A message that said "no permission" would send an
+        operator off to buy a permission the account already has.
+        """
+        for server_text, named in (
+            ("抱歉，您访问接口(major_news)频率超限(40次/天)", "40 calls/day"),
+            ("抱歉，您访问接口(major_news)频率超限(30次/小时)", "30 calls/hour"),
+            ("抱歉，您访问接口(major_news)频率超限(20次/分钟)", "20 calls/minute"),
+        ):
+            with self.subTest(quota=named):
+                client, _ = _client([_error(40203, server_text)])
+                with self.assertRaises(VendorUnavailableError) as caught:
+                    client.call("major_news", {"start_date": "20251101", "end_date": "20251130"})
+                message = str(caught.exception)
+                self.assertIn("quota", message.lower())
+                self.assertIn(named, message)
+                self.assertNotIn("permission", message.lower())
+
+    def test_a_quota_error_is_still_a_vendor_failure(self):
+        """The error type does not change: both cases are "the vendor could not answer".
+
+        The engine's handling of a spent quota and a missing permission is the
+        same -- the data is reported unavailable -- so only the message changes.
+        """
+        client, _ = _client([_error(40203, "抱歉，您访问接口(major_news)频率超限(40次/天)")])
+        with self.assertRaises(VendorUnavailableError):
+            client.call("major_news", {"start_date": "20251101", "end_date": "20251130"})
+
     def test_the_token_never_appears_in_an_error_message(self):
         """Neither an API error nor a transport failure leaks the token."""
         client, _ = _client([_error(99999, "weird")], token="dummy-key-abc123")
@@ -1259,23 +1290,19 @@ class TushareNews(unittest.TestCase):
         with self.assertRaises(NoMarketDataError):
             self._news(fake)
 
-    def test_an_empty_window_with_a_failed_headline_feed_says_the_feed_failed(self):
-        """No reports and a feed that could not be served is not an absence of news.
+    def test_an_empty_window_with_a_failed_report_feed_is_not_an_absence_of_news(self):
+        """A feed that could not be served is not an absence of news.
 
         The analyst would read "no news" as a fact about the instrument, but
-        the truth is that a feed failed, so the reason is carried into the
-        error, the way the market vendor's stale-frame error carries its own.
+        the truth is that the feed failed, so the failure is raised as the
+        engine's unavailable error rather than dressed up as an empty answer.
         """
-        fake = _FakeNews(report_rc=[], unavailable=["major_news"])
-        with self.assertRaises(NoMarketDataError) as caught:
+        fake = _FakeNews(report_rc=[], unavailable=["report_rc"])
+        with self.assertRaises(VendorUnavailableError):
             self._news(fake)
-        detail = str(caught.exception)
-        self.assertIn("could not be served whole", detail)
-        # And it does not read as a plain absence of news.
-        self.assertNotIn("returned no news", detail)
 
     def test_an_empty_window_with_a_served_feed_reads_as_an_absence(self):
-        """Both feeds answered and neither had anything: that is a fact about the instrument."""
+        """The report feed answered and had nothing: that is a fact about the instrument."""
         fake = _FakeNews(report_rc=[], major_news=[])
         with self.assertRaises(NoMarketDataError) as caught:
             self._news(fake)
@@ -1376,7 +1403,8 @@ class TushareNews(unittest.TestCase):
             "ts_code,name,report_date,report_title,org_name,quarter,rating,max_price,"
             "min_price,eps,pe,roe,ev_ebitda,op_rt,op_pr,tp,np",
         )
-        self.assertEqual(asked["major_news"], "title,pub_time,src,url")
+        # The headline feed is not asked for here at all.
+        self.assertNotIn("major_news", asked)
 
     def test_the_answer_is_limited_and_says_how_many_were_left_out(self):
         """A truncated answer says what it left out: a silent cut reads as the whole."""
@@ -1388,11 +1416,11 @@ class TushareNews(unittest.TestCase):
         self.assertEqual(text.count("### "), 2)
         self.assertIn("3 more news entries were not shown", text)
 
-    def test_the_headlines_are_not_fetched_when_the_reports_fill_the_limit(self):
-        """The reports fill the limit on their own, so the headlines are not worth a call.
+    def test_the_reports_are_cut_to_the_limit_and_the_headlines_are_not_asked_for(self):
+        """The limit cuts the reports, and the headline feed is never asked for it.
 
-        A capped headline window costs the client several calls to split and
-        merge, and the answer would be the same without them.
+        The headline feed is the market's, not the instrument's, and a capped
+        headline window costs the client several calls to split and merge.
         """
         fake = _FakeNews(
             report_rc=[_report_rc_row(f"202511{day:02d}", f"研报{day}") for day in range(1, 6)],
@@ -1403,8 +1431,28 @@ class TushareNews(unittest.TestCase):
         asked = [name for name, _, _ in fake.calls]
         self.assertNotIn("major_news", asked)
         self.assertEqual(text.count("### "), 2)
-        # And the answer says the headlines are absent, not that there were none.
-        self.assertIn("The market headlines were not fetched", text)
+        # And the cut is said out loud: a silent cut reads as the whole.
+        self.assertIn("3 more news entries were not shown", text)
+
+    def test_the_ticker_news_never_asks_for_the_market_headlines(self):
+        """The headline feed is market-wide: it says nothing about the ticker.
+
+        A live run put a headline about another company's acquisition into the
+        answer for 600519.SH. The per-ticker feed is the broker research
+        reports and nothing else: the market headlines belong to the global
+        feed, so the ticker answer must not carry them and must not spend the
+        headline interface's quota on them.
+        """
+        fake = _FakeNews(
+            report_rc=[_report_rc_row("20251130", "贵州茅台")],
+            major_news=[_major_news_row("2025-11-27 23:58:13", "零跑董事长回应一汽入股")],
+        )
+        text = self._news(fake)
+        asked = [name for name, _, _ in fake.calls]
+        self.assertEqual(asked, ["report_rc"])
+        self.assertNotIn("零跑董事长回应一汽入股", text)
+        # The research report itself is still in the answer.
+        self.assertIn("贵州茅台", text)
 
     def test_a_future_window_ends_on_the_as_of_date(self):
         """Asking for tomorrow must not fetch tomorrow's report."""
@@ -1419,25 +1467,13 @@ class TushareNews(unittest.TestCase):
         self.assertEqual(asked[0]["end_date"], today.strftime("%Y%m%d"))
 
     def test_the_market_headlines_are_labelled_as_market_wide(self):
-        """The headline feed carries no ticker: its headlines are not about the instrument."""
+        """The headline feed carries no ticker: its headlines are about no instrument."""
         fake = _FakeNews(
-            report_rc=[_report_rc_row("20251130", "贵州茅台")],
             major_news=[_major_news_row("2025-11-27 23:58:13", "零跑董事长回应一汽入股")],
         )
-        text = self._news(fake)
+        text = self._global(fake, as_of="2025-11-27", look_back=7)
         self.assertIn("零跑董事长回应一汽入股", text)
         self.assertIn("market-wide headline", text)
-        self.assertIn("not about 600519.SH", text)
-
-    def test_a_headline_feed_that_cannot_be_served_whole_leaves_the_reports_intact(self):
-        """The headlines are a supplement: their failure must not take the reports down."""
-        fake = _FakeNews(
-            report_rc=[_report_rc_row("20251130", "贵州茅台")],
-            unavailable=["major_news"],
-        )
-        text = self._news(fake)
-        self.assertIn("贵州茅台", text)
-        self.assertIn("The market headlines were not available", text)
 
     def test_a_whole_feed_is_not_reported_as_truncated(self):
         """The client splits a capped window and merges the halves: the answer is whole.
@@ -1447,13 +1483,12 @@ class TushareNews(unittest.TestCase):
         would be a falsehood about the feed.
         """
         fake = _FakeNews(
-            report_rc=[_report_rc_row("20251130", "贵州茅台")],
             major_news=[_major_news_row("2025-11-30 09:00:00", f"头条{n}") for n in range(800)],
         )
-        with mock.patch.object(tushare_news, "get_config", return_value={"news_article_limit": 1000}):
-            text = self._news(fake)
+        with mock.patch.object(tushare_news, "get_config", return_value={"global_news_article_limit": 1000}):
+            text = self._global(fake, as_of="2025-11-30", look_back=7)
         # Every headline is in the answer, and the answer says none is missing.
-        self.assertEqual(text.count("### "), 801)
+        self.assertEqual(text.count("### "), 800)
         self.assertNotIn("may be missing", text)
         self.assertNotIn("at most 800", text)
 
@@ -1509,6 +1544,33 @@ class TushareNews(unittest.TestCase):
         fake = _FakeNews(major_news=[])
         text = self._global(fake, as_of="2025-11-30", look_back=7)
         self.assertIn("No global news found between 2025-11-23 and 2025-11-30", text)
+
+    def test_the_global_news_is_fetched_once_and_read_from_the_cache_afterwards(self):
+        """The headline feed allows 40 calls a day; a second window must not cost one.
+
+        The global news is kept on disk under the desk's own cache directory, so
+        the rest of the day's runs read the window from disk instead of
+        spending a call on a quota this account spends in minutes.
+        """
+        calls = []
+
+        def post(self, api_name, params, fields=""):
+            calls.append((api_name, dict(params), fields))
+            return _payload(
+                ["title", "pub_time", "src", "url"],
+                [["宏观头条", "2025-11-28 09:00:00", "凤凰财经", "https://example.com/x"]],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(tushare_news, "TUSHARE_CACHE_DIR", Path(tmp)), \
+                    mock.patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token"}), \
+                    mock.patch.object(tushare_client.TushareClient, "_post", post):
+                first = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
+                second = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
+            cached = list(Path(tmp).glob("major_news-*.json"))
+        self.assertEqual(first, second)
+        self.assertEqual(len(calls), 1, "the second call was served from the disk cache")
+        self.assertEqual(len(cached), 1, "the window was kept on disk")
 
 
 class TushareWiring(unittest.TestCase):

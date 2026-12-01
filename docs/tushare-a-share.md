@@ -29,7 +29,7 @@ methods:
 | `get_indicators` | the engine's thirteen indicators, on those bars | `daily`, `adj_factor` |
 | `get_fundamentals` | market snapshot of the last trading day + the latest report | `daily_basic`, `fina_indicator` |
 | `get_balance_sheet` / `get_cashflow` / `get_income_statement` | the statements, as announced | `balancesheet`, `cashflow`, `income` |
-| `get_news` | broker research reports about the ticker + market headlines | `report_rc`, `major_news` |
+| `get_news` | the broker research reports about the ticker | `report_rc` |
 | `get_global_news` | the market headlines of the last few days | `major_news` |
 
 Three tools are **not** routed to Tushare and keep their default vendor, because
@@ -72,10 +72,13 @@ A-share ticker.
 
 **The account needs access to the interfaces this path calls**: `daily`, `adj_factor`,
 `daily_basic`, `income`, `balancesheet`, `cashflow`, `fina_indicator`, `report_rc`,
-`major_news`. If one is missing, the API answers `40203` and the run's data call
-fails loudly (see §7) rather than returning an empty answer. The points/permission
-table is <https://tushare.pro/document/1?doc_id=290>; the per-interface quota is
-<https://tushare.pro/document/1?doc_id=108>.
+`major_news`. If one is missing, the API answers `40203` and the **call** fails
+loudly — the vendor raises the engine's "unavailable" error rather than returning an
+empty answer — while the **run** carries on and reports that data as unavailable
+(see §7). The same code also answers when the account has spent an interface's call
+quota, which is a different problem with a different fix (§6.1). The
+points/permission table is <https://tushare.pro/document/1?doc_id=290>; the
+per-interface quota is <https://tushare.pro/document/1?doc_id=108>.
 
 ---
 
@@ -132,8 +135,13 @@ for that report period*. It does not mean *the value that was on the table on th
 date*.
 
 The desk does not surface the correction flag: the vendor asks for `ann_date` and the
-line items, not `update_flag`, so a revision is invisible in the run — the figure
-appears under its announcement date with nothing marking it as revised.
+line items, not `update_flag`. The caveat is printed in the two header lines
+instead, and those are the lines to look for when reviewing an old run:
+
+- the statement table's header — *"Tushare serves each report's corrected version, so
+  a figure may differ from the value first published"*;
+- the fundamentals block's — *"The reported figures are the values Tushare holds for
+  that report; the interface does not report whether a figure was later corrected."*
 
 `fina_indicator` — the interface behind the reported fundamentals (ROE, margins,
 EPS, book value per share) — has **no `update_flag` at all**. It cannot tell you that
@@ -147,9 +155,10 @@ the fundamentals block prints `(announced YYYY-MM-DD)` beside every reported fig
 That date answers one question: *when did this report become knowable?* It does not
 certify that the number behind it is the number that was published on that day.
 
-On every row the probe saw, the first announcement date and the final one coincided
-(`ann_date == f_ann_date`); for a report that was restated they need not, and the
-desk prints the first of the two.
+On every row the probe saw, the two announcement dates coincided (`ann_date ==
+f_ann_date`); which of the two is earlier was never established. The desk prints
+`ann_date` and does not request `f_ann_date` at all — visible in the field list the
+vendor sends — so the date in a run is the one the vendor asked Tushare for.
 
 A report announced **after** the as-of date is invisible: rows are filtered on
 `ann_date <= as-of`, so a quarter that was not yet filed cannot leak into a past
@@ -175,6 +184,44 @@ vendor exposes only the current version of a report.
 **A run that compares the two markets is comparing them on different data vintages.**
 Say so in the write-up, and do not read a difference between an A-share margin and a
 US margin as a difference in the businesses.
+
+### 4.5 The units behind the numbers
+
+Tushare does not use the units the tables are read in. The rendered tables carry
+their own labels; this is what sits behind them, and what a raw API answer holds.
+
+| Where | Tushare's unit | What the run shows |
+|---|---|---|
+| statement amounts (`income`, `balancesheet`, `cashflow`) | 元 (yuan) | **CNY in millions** — the header says so, and a revenue of 130,903,889,634.88 元 is printed as `130904` |
+| market capitalisation (`total_mv`, `circ_mv`) | 万元 (ten thousand yuan) | **CNY** — `180909216.61` 万元 is printed as `1809092166100 CNY` |
+| share count (`total_share`) | 万股 (ten thousand shares) | **shares** — `125227.0215` 万股 is printed as `1252270215 shares` |
+| research-report forecasts (`op_rt`, `op_pr`, `tp`, `np`) | 万元 | **CNY in millions** — `19682800.0` 万元 is printed as `revenue: 196828 CNY mn` |
+| per-share figures (`eps`, `bps`, `ocfps`, the target prices) | 元 per share | yuan per share — e.g. `eps: 76.96 CNY/share`, and a target price as a range in yuan (`1600.00-1800.00 CNY`) |
+| daily volume (`daily.vol`) | 手 (a lot is 100 shares) | **shares** (§5) |
+| daily turnover (`daily.amount`) | 千元 (thousand yuan) | **not in the run**: the engine's price table has no turnover column, so the desk does not ask for the field |
+
+Two of Tushare's field names are easy to misread, because the amount and the ratio
+differ by one word:
+
+- **`gross_margin` is an amount in 元, not a margin.** For the 2025-09-30 report it
+  was 117,269,735,582.09 — a gross profit of 117 billion yuan. The **percentage** is
+  the separate field `grossprofit_margin` (91.29 %), and that is the one the
+  fundamentals block prints as `Gross Margin`. The amount-named field is never
+  printed.
+- `profit_dedt` and `extra_item` are amounts in 元 as well, despite looking like
+  ratios. They are not printed either.
+
+### 4.6 The columns are the desk's, not the vendor's
+
+Tushare's **default column set is not stable**. The same `report_rc` query returned
+**14** columns in one probe run, at least **16** in the next and **21** in the last —
+all on 2026-12-01, and the capped and the uncapped answers carried the same 21
+columns, so what changed was the interface rather than the query.
+
+Every vendor here therefore names the columns it wants, and the client turns a
+response that is missing one of them into an error rather than a row with a hole in
+it. A run's tables therefore have the same columns every time, even though the
+vendor's own answers do not.
 
 ---
 
@@ -209,19 +256,55 @@ run can say.
 
 | Missing | Why | What the run shows instead |
 |---|---|---|
-| **Exchange announcements** (交易所公告) | the A-share announcement interface (`anns_d`) is behind a separately paid permission; it returned `40203` on the probe account | the news feed carries **no announcements** — only broker research reports and market headlines |
+| **Exchange announcements** (交易所公告) | the A-share announcement interface (`anns_d`) is behind a separately paid permission; it returned `40203` on the probe account | the news feed carries **no announcements** — the ticker feed has the broker research reports, the global feed the market headlines |
 | **Research-report text** (研报正文/摘要) | the `research_report` library, which carries the abstract and the PDF link, is behind a separately paid permission (`40203`) | each report appears as its title, broker, rating, forecast figures and target price — **no body, no abstract, no link** |
-| **Retail sentiment** (StockTwits, Reddit) | those services list US tickers; a Chinese code has no stream and no cashtag | the sentiment analyst's social blocks come back empty — `<stocktwits unavailable: HTTPError>` or `<no Reddit posts found mentioning 600519.SH across ...>`; its news block is Tushare's research reports and headlines |
+| **Retail sentiment** (StockTwits, Reddit) | those services list US tickers; a Chinese code has no stream and no cashtag | the sentiment analyst's social blocks come back empty — `<stocktwits unavailable: HTTPError>` or `<no Reddit posts found mentioning 600519.SH across ...>`; its news block is Tushare's broker research reports, the ticker feed |
 | **Insider transactions** | not a Tushare interface | the tool stays on Yahoo: `No insider transactions reported for symbol '600519.SS'` |
 | **China macro data** | FRED and Polymarket are not routed to Tushare | US macro series and market-implied odds; no Chinese macro |
+| **Hong Kong stocks** | Tushare spells its Hong Kong codes with five digits, zero-padded (`00700.HK`), where the Yahoo path uses four (`0700.HK`); a wrong code comes back as **no rows**, not as an error | the Hong Kong market is **not available on this path**: only `.SH` and `.SZ` tickers take it (§3), so a `.HK` ticker runs the Yahoo path, and it needs Yahoo's four-digit spelling |
 
-Two more limits of the news feed, worth knowing before a run is read:
+### 6.1 The row caps, the call quotas and the disk cache
 
-- The market headlines are **market-wide**: `major_news` carries no ticker, so its
-  headlines are not about the instrument. The answer says so on every headline line.
-- The headline feed stops at **800 rows** and keeps the *newest* ones, so widening the
-  window does not recover older headlines. The research-report feed is always asked
-  with a date window, because a query without one comes back at the interface's cap.
+**The headline feed is market-wide.** `major_news` carries no ticker, so its headlines
+are about the market and not about an instrument: they are served by the **global**
+feed, never by the ticker feed, whose entries are the broker research reports about
+the instrument. The global answer says "market-wide headline" on every line.
+
+**Row caps.** A response that comes back at the interface's cap is not the whole
+window, so the client splits the date window in half and asks again for each half,
+then merges the halves: the answer no longer depends on which end of the window the
+server kept. The caps are:
+
+| Interface | Rows per call | Where the number comes from |
+|---|---|---|
+| `major_news` | 800 | **measured** — a 2-day, a 9-day and an 11-month window all came back at exactly 800 |
+| `report_rc` | 3000 | the documentation's 单次最大3000条; **5000** was measured on this account, so the desk splits at the smaller number |
+| `anns_d` | 2000 | the documentation; the desk cannot read this interface at all (no permission) |
+
+The headline feed keeps the **newest** rows, so widening the window does not recover
+older headlines. The research-report feed is always asked with a date window, because
+a query without one comes back at the interface's cap.
+
+**Call quotas — the headline feed is the fragile one.** On this account `major_news`
+allows **40 calls a day, 30 an hour and 20 a minute**. The live run called the global
+news seven times, and the server refused the later ones with `频率超限(40次/天)`,
+`频率超限(30次/小时)` and `频率超限(20次/分钟)` in turn — the rest of that run's global
+news came back unavailable. So:
+
+- the **research-report feed is the reliable one** — it is the ticker feed, and its
+  quota is not the tight one;
+- the **headline feed goes unavailable** once its quota is spent, and the run then
+  reports the global news as unavailable rather than inventing it;
+- the ways out are **buying more quota** for the account, or **using the reports**.
+
+**The disk cache.** The client can keep the answers it fetches on disk, and the global
+news path is the one that does: it uses the desk's own cache directory under the
+engine's state directory (`state/tushare_data_cache`). One window is therefore
+fetched **once**: the rest of the day's runs read the headlines from disk instead of
+spending a call. The cache has **no expiry**, so a window that ends today serves
+the morning's headlines for the rest of the day — acceptable for a market-wide
+headline feed, and the reason the research-report feed is not cached: a report
+published during the day must still be in a later run's answer.
 
 ---
 
@@ -238,11 +321,12 @@ NO_DATA_AVAILABLE: No usable market data for '600519.SH' from any configured ven
 ```
 
 On the A-share path this is what a ticker Tushare does not know, a report period with
-no announcement by the as-of date, a news window with no research report and no
-headline, and a price frame that is stale all look like.
+no announcement by the as-of date, a news window with no research report, and a price
+frame that is stale all look like.
 
 **Unavailable** — the vendor could not be served: the account was throttled, the
-network failed, or the account has no permission for the interface:
+network failed, the account has no permission for the interface, or the interface's
+call quota was spent:
 
 ```
 DATA_UNAVAILABLE: no configured vendor could serve get_income_statement right now (...).
@@ -250,7 +334,10 @@ DATA_UNAVAILABLE: no configured vendor could serve get_income_statement right no
 
 A missing permission shows up here, not as an empty table. The run continues and the
 agent is told the data is unavailable; it does not silently fall back to another
-provider.
+provider. The message carries the server's own reason, and the two reasons are
+different problems with different fixes: a spent quota says the quota was exceeded
+and names it (`the quota it named is 40 calls/day`), while a missing permission says
+that the account has no access to the interface.
 
 **Not configured** — the token is missing from the environment, or the API rejected
 it. This is a setup problem, not a data problem: the router re-raises it and the run
@@ -271,10 +358,14 @@ not-configured error, check §2 first.
    sheet's are balances at the period end (§4.3).
 4. The prices are on the **as-of adjustment basis**, and a factor published after the
    as-of date was not used (§5).
-5. The news feed has **no announcements and no report bodies**, and its headlines are
-   market-wide (§6).
+5. The news feed has **no announcements and no report bodies**; the ticker feed carries
+   the broker research reports and the global feed the market-wide headlines (§6).
 6. The social sentiment and insider-transaction inputs are **empty** (§6).
 7. It is **not comparable with a US run** on the same footing (§4.4).
+8. The global headlines may be **a day old**: the disk cache has no expiry, so a
+   window that ends today keeps serving the morning's headlines (§6.1).
+9. Every figure is on Tushare's own scale — the units and the conversions are in
+   §4.5, and the tables carry their own labels.
 
 **Cost and time.** One sequential Tushare call took a median of **1.5 s**
 (10 calls, 1.2–4.7 s) and the client sustains roughly **30–50 calls/minute**; an

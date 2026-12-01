@@ -1,6 +1,6 @@
 """Tushare news: broker research reports and market headlines, inside the window.
 
-Two rules carry the point-in-time correctness of this vendor:
+Three rules carry the point-in-time correctness of this vendor:
 
 * **Nothing published after the as-of date is served.** The window's end is
   clamped to today, and every row that comes back is filtered on its own date
@@ -10,6 +10,11 @@ Two rules carry the point-in-time correctness of this vendor:
   row per forecast quarter -- the 招商证券 report of 2025-11-30 arrives as its
   2027Q4 row and as its 2026Q4 row -- so the rows are grouped by report before
   they are rendered, or the 68 rows of a month would read as 68 reports.
+* **The ticker feed carries the research reports only.** ``major_news`` is a
+  market-wide headline feed with no ticker in it: a headline about another
+  company's acquisition is not news about this instrument. The headlines belong
+  to the global feed, and asking for them per ticker spent the headline
+  interface's quota on rows that said nothing about the instrument.
 
 The units are converted and stated, because the analyst reads this answer next
 to the US one: Tushare's forecast amounts (``op_rt``, ``op_pr``, ``tp``, ``np``)
@@ -22,16 +27,24 @@ Two interfaces are reachable on this account, and only two: ``report_rc``
 market-wide headline feed). The exchange-announcement interface (``anns_d``)
 and the research-report library that carries the abstracts (``research_report``)
 need separately paid permissions, so this vendor never asks for them.
+
+The headline feed is the one with the tight quota (40 calls a day, 30 an hour,
+20 a minute on this account), so the global feed reads and writes the desk's
+disk cache: one window is fetched once and the rest of the day's runs read it
+from disk. The research-report feed is not cached -- a report published during
+the day must still be in a later run's answer, and that feed's quota is not
+the tight one.
 """
 
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.errors import NoMarketDataError, VendorUnavailableError
 
-from .tushare_client import ROW_CAPS, TushareClient, clamp_as_of
+from .tushare_client import ROW_CAPS, TUSHARE_CACHE_DIR, TushareClient, clamp_as_of
 from .tushare_symbols import tushare_symbol
 
 # The columns this vendor reads. Asking for them pins the answer's shape: the
@@ -63,60 +76,31 @@ DEFAULT_GLOBAL_LIMIT = 10
 
 
 def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
-    """Broker research reports about an A-share, and the market's headlines, in the window.
+    """The broker research reports about an A-share, published inside the window.
 
     The window is the one the analyst asked for, and its end is clamped to
-    today: a run must not read a report published after it. The research
-    reports come first, because they are about the instrument; the headlines
-    are the market's, and the answer says which is which.
+    today: a run must not read a report published after it.
 
-    The headlines are fetched only when the reports leave room for them: a
-    capped headline window costs the client several calls to split and merge,
-    and the answer would be the same without them.
+    Only the research reports are served here. The market headlines are a
+    market-wide feed with no ticker in it -- a headline about another
+    company's acquisition is not news about this instrument -- so they belong
+    to the global feed, and asking for them per ticker spent the headline
+    interface's quota on rows that said nothing about the instrument.
     """
     ts_code = tushare_symbol(symbol)
     as_of = _parse_date(clamp_as_of(end_date))
     start = _parse_date(start_date)
     limit = get_config().get("news_article_limit", DEFAULT_NEWS_LIMIT)
-    client = _client()
-    reports = _research_reports(client, ts_code, start, as_of)
-    headlines: list[str] = []
-    note = ""
-    failure: VendorUnavailableError | None = None
-    if limit > 0 and len(reports) >= limit:
-        # The reports fill the limit on their own, so the headlines would not be
-        # in the answer. Asking for them would cost the calls a capped window
-        # needs to be split into, for an answer that would be the same. (A limit
-        # of zero shows nothing at all, so the feed is still asked.)
-        note = (
-            "The market headlines were not fetched: the research reports already fill "
-            f"the limit of {limit} entries.\n"
-        )
-    else:
-        try:
-            headlines = [
-                _render_headline(row, ts_code)
-                for row in _headlines(client, start, as_of)
-            ]
-        except VendorUnavailableError as exc:
-            # The headlines are a supplement to the research reports, so a feed that
-            # could not be served whole is noted instead of taking the reports down
-            # with it.
-            failure = exc
-            note = (
-                "The market headlines were not available: the headline feed could not be "
-                f"served whole ({exc}).\n"
-            )
-    if not reports and not headlines:
-        raise NoMarketDataError(symbol, ts_code, _no_news_detail(ts_code, start, as_of, failure))
-    entries = (reports + headlines)[:limit]
-    hidden = len(reports) + len(headlines) - len(entries)
+    reports = _research_reports(_client(), ts_code, start, as_of)
+    if not reports:
+        raise NoMarketDataError(symbol, ts_code, _no_news_detail(ts_code, start, as_of))
+    entries = reports[:limit]
+    hidden = len(reports) - len(entries)
     return _answer(
         f"## {_label(symbol, ts_code)} News, from {start_date} to {end_date}:",
         entries,
         hidden,
         limit,
-        note,
     )
 
 
@@ -128,6 +112,11 @@ def get_tushare_global_news(
     The window ends on the as-of date, clamped to today, and reaches back
     ``look_back_days``; both the window and the number of headlines come from
     the engine's configuration when the caller does not give them.
+
+    The headlines come from the disk cache: the interface allows 40 calls a
+    day, 30 an hour and 20 a minute on this account, and the news analyst
+    asks for the global news several times a run, so one window is fetched
+    once and the rest of the day's runs read it from disk.
     """
     config = get_config()
     if look_back_days is None:
@@ -136,7 +125,7 @@ def get_tushare_global_news(
         limit = config.get("global_news_article_limit", DEFAULT_GLOBAL_LIMIT)
     as_of = _parse_date(clamp_as_of(as_of_date))
     start = as_of - timedelta(days=look_back_days)
-    rows = _headlines(_client(), start, as_of)
+    rows = _headlines(_client(TUSHARE_CACHE_DIR), start, as_of)
     if not rows:
         return f"No global news found between {start.isoformat()} and {as_of.isoformat()}\n"
     entries = [_render_headline(row) for row in rows[:limit]]
@@ -149,9 +138,14 @@ def get_tushare_global_news(
     )
 
 
-def _client() -> TushareClient:
-    """A client for one answer. The token comes from the environment."""
-    return TushareClient()
+def _client(cache_dir: Path | None = None) -> TushareClient:
+    """A client for one answer. The token comes from the environment.
+
+    ``cache_dir`` is the desk's own cache directory when the answers are worth
+    keeping on disk: the headline feed's quota is the tight one, and a window
+    it has already answered does not have to be asked for again.
+    """
+    return TushareClient(cache_dir=cache_dir)
 
 
 def _research_reports(
@@ -255,17 +249,16 @@ def _render_quarter(row: dict) -> str:
     )
 
 
-def _render_headline(row: dict, subject: str | None = None) -> str:
+def _render_headline(row: dict) -> str:
     """One market-wide headline: its title, its source and the day it was published."""
     title = _text(row.get("title")) or "untitled headline"
     src = _text(row.get("src")) or "unknown source"
-    where = f"market-wide headline, not about {subject}" if subject else "market-wide headline"
-    return f"### {title} (source: {src})\n{_pub_time(row).date().isoformat()} | {where}\n\n"
+    return f"### {title} (source: {src})\n{_pub_time(row).date().isoformat()} | market-wide headline\n\n"
 
 
-def _answer(header: str, entries: list[str], hidden: int, limit: int, note: str = "") -> str:
+def _answer(header: str, entries: list[str], hidden: int, limit: int) -> str:
     """The answer: the header, the entries, and what was left out of them."""
-    return f"{header}\n\n{''.join(entries)}{_truncation_note(hidden, limit)}{note}"
+    return f"{header}\n\n{''.join(entries)}{_truncation_note(hidden, limit)}"
 
 
 def _label(symbol: str, ts_code: str) -> str:
@@ -279,22 +272,15 @@ def _label(symbol: str, ts_code: str) -> str:
     return ts_code if ts_code == asked else f"{ts_code} (from {asked})"
 
 
-def _no_news_detail(
-    ts_code: str, start: date, as_of: date, failure: VendorUnavailableError | None
-) -> str:
-    """Why there is no news: an absence, or a feed that could not be served.
+def _no_news_detail(ts_code: str, start: date, as_of: date) -> str:
+    """Why there is no news: the research-report feed had nothing for the window.
 
-    The two are different facts. A feed that failed is not an absence of news,
-    and the error says which one it is, the way the market vendor's stale-frame
-    error says why it refused the frame.
+    A feed that could not be served is a different fact -- it raises the
+    engine's "unavailable" error instead of this one -- so an absence of
+    reports is never read as an absence of news.
     """
     window = f"between {start.isoformat()} and {as_of.isoformat()}"
-    if failure is None:
-        return f"tushare returned no news for {ts_code} {window}"
-    return (
-        f"the research-report feed returned no report for {ts_code} {window}, and the "
-        f"headline feed could not be served whole: {failure}"
-    )
+    return f"tushare returned no news for {ts_code} {window}"
 
 
 def _truncation_note(hidden: int, limit: int) -> str:

@@ -8,6 +8,13 @@ answer that leaves out a column the caller asked for is a failure as well: a
 row with a hole in it reads as a zero. The token never appears in a message,
 not even when the server echoes it back.
 
+A refused call carries the server's own reason. Tushare's code 40203 covers
+two different failures -- the account has no permission for the interface, and
+the account has spent the interface's call quota -- and the server tells them
+apart in the message text. The message therefore names the quota when the
+quota is what ran out: an operator who read "no permission" would go and buy
+a permission the account already has.
+
 The client also owns the two things every vendor function would otherwise
 repeat: pacing the calls so the account stays under its limit, and caching the
 answers on disk. A cached entry that is empty or short of a column is treated
@@ -20,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -30,9 +38,16 @@ from tradingagents.dataflows.errors import (
     VendorUnavailableError,
 )
 
+from .settings import ENGINE_STATE_DIR
+
 log = logging.getLogger("deskapp.tushare_client")
 
 TUSHARE_API = "https://api.tushare.pro"
+
+# The desk's own cache for Tushare's answers: a directory under the engine's
+# state directory, where the desk keeps what it shares with the engine, named
+# the way the desk names its other caches (see AIHF_DATA_CACHE in settings.py).
+TUSHARE_CACHE_DIR = ENGINE_STATE_DIR / "tushare_data_cache"
 
 # Row caps per interface. Where the documentation and the measurement disagree,
 # the smaller number wins: splitting earlier costs a few extra calls, splitting
@@ -52,8 +67,27 @@ ROW_CAPS = {
 INVALID_TOKEN_CODES = {-2001, 40002}
 # The API's answer when the account is being throttled.
 RATE_LIMIT_CODES = {40003, 40202}
-# The API's answer when the account has no access to the interface.
+# The API's answer when the account has no access to the interface -- or when
+# the account has spent the interface's call quota. The two share the code and
+# the server tells them apart in the message text.
 PERMISSION_CODES = {40203}
+
+# The words the server uses when the quota, not the permission, is the problem.
+# The permission message ("您没有接口(news)访问权限") carries none of them.
+QUOTA_WORDS = (
+    "频率超限", "频次超限", "次数超限", "调用超限", "超出限制",
+    "quota", "rate limit", "too many requests",
+)
+
+# The quota the server names, e.g. "40次/天" or "20 calls/minute".
+QUOTA_RE = re.compile(
+    r"(\d+)\s*(?:次|calls?)\s*/\s*(天|日|小时|分钟|月|day|hour|minute|month)"
+)
+
+# The period a quota is counted over, in the words the desk's messages use.
+QUOTA_PERIODS = {
+    "天": "day", "日": "day", "小时": "hour", "分钟": "minute", "月": "month",
+}
 
 
 def clamp_as_of(date_str: str | None) -> str:
@@ -358,7 +392,33 @@ def _error_for(code: int, msg: str, api_name: str) -> Exception:
             f"Tushare is throttling this account (code {code}); the call was not served"
         )
     if code in PERMISSION_CODES:
+        if _quota_exceeded(msg):
+            return VendorUnavailableError(
+                f"Tushare says the call quota for {api_name} was exceeded (code {code}); "
+                f"{_quota_name(msg)}: {msg}"
+            )
         return VendorUnavailableError(
             f"Tushare says this account has no permission for {api_name} (code {code}): {msg}"
         )
     return VendorUnavailableError(f"Tushare returned code {code} for {api_name}: {msg}")
+
+
+def _quota_exceeded(msg: str) -> bool:
+    """Whether the server's message says the quota ran out, not the permission."""
+    lowered = msg.lower()
+    return any(word in lowered for word in QUOTA_WORDS)
+
+
+def _quota_name(msg: str) -> str:
+    """The quota the server named, in the desk's words.
+
+    The server writes the quota it is enforcing -- "40次/天", "20 calls/minute"
+    -- and an operator who is told the quota but not its size cannot tell
+    whether the account is over its daily cap or its per-minute one. When the
+    message names no quota, that is said rather than guessed at.
+    """
+    match = QUOTA_RE.search(msg)
+    if match is None:
+        return "the server did not name the quota"
+    count, period = match.group(1), match.group(2)
+    return f"the quota it named is {count} calls/{QUOTA_PERIODS.get(period, period)}"
