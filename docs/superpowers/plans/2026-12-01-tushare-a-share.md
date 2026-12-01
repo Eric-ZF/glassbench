@@ -681,7 +681,7 @@ class TushareWiring(unittest.TestCase):
         """VARIANTS carries a tushare_cn entry with a label and a detail."""
 
     def test_the_variant_routes_every_tushare_method(self):
-        """engine_config(variant="tushare_cn") names tushare for all seven methods."""
+        """engine_config(variant="tushare_cn") names tushare for every method in TUSHARE_METHODS."""
 
     def test_a_run_without_the_variant_keeps_the_default_vendors(self):
         """tool_vendors stays empty by default, so the US path is untouched."""
