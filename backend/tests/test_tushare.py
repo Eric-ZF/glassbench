@@ -19,6 +19,11 @@ The statement vendor serves a report only once it was announced: a quarter's fig
 become knowable on the announcement date, not at the period end, so every row is
 filtered on the announcement date and every figure printed carries it. Its tests use
 hand-made report rows instead of the network.
+
+The news vendor serves what was published inside the window the analyst asked for, and
+it groups the rows of one broker research report: Tushare answers with one row per
+forecast quarter, so the rows of a month would otherwise read as dozens of reports. Its
+tests use hand-made research reports and headlines instead of the network.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from deskapp import (
     tushare_client,
     tushare_indicators,
     tushare_market,
+    tushare_news,
     tushare_statements,
     tushare_symbols,
 )
@@ -1137,6 +1143,263 @@ class TushareFundamentals(unittest.TestCase):
             "ts_code,ann_date,end_date,roe,roe_dt,grossprofit_margin,netprofit_margin,"
             "debt_to_assets,current_ratio,quick_ratio,eps,bps,ocfps",
         )
+
+
+class _FakeNews:
+    """A stand-in for the Tushare client: canned rows per interface, recorded calls.
+
+    The fake ignores the window it is given, which is what makes the vendor's own
+    filtering the only thing standing between the answer and a row published
+    outside the window the analyst asked for.
+    """
+
+    def __init__(self, report_rc=(), major_news=(), unavailable=()):
+        self.rows = {
+            "report_rc": [dict(row) for row in report_rc],
+            "major_news": [dict(row) for row in major_news],
+        }
+        self.unavailable = set(unavailable)
+        self.calls = []
+
+    def call(self, api_name, params, fields=""):
+        self.calls.append((api_name, dict(params), fields))
+        if api_name in self.unavailable:
+            raise VendorUnavailableError(f"tushare could not serve {api_name} whole")
+        if api_name not in self.rows:
+            raise AssertionError(f"the news vendor asked for an unexpected interface: {api_name}")
+        return [dict(row) for row in self.rows[api_name]]
+
+
+def _report_rc_row(report_date, report_title, org_name="招商证券", quarter="2026Q4", **values):
+    """One broker research-report row, shaped like Tushare's: amounts in 万元, prices in 元."""
+    row = {
+        "ts_code": "600519.SH",
+        "name": "贵州茅台",
+        "report_date": report_date,
+        "report_title": report_title,
+        "org_name": org_name,
+        "quarter": quarter,
+        "rating": "强烈推荐",
+        "max_price": None,
+        "min_price": None,
+        "eps": 73.49,
+        "pe": 19.7,
+        "roe": 34.0,
+        "ev_ebitda": 13.8,
+        "op_rt": 18741700.0,
+        "op_pr": None,
+        "tp": 12769400.0,
+        "np": 9203400.0,
+    }
+    row.update(values)
+    return row
+
+
+def _major_news_row(pub_time, title, src="凤凰财经"):
+    """One market-wide headline, shaped like Tushare's."""
+    return {
+        "title": title,
+        "pub_time": pub_time,
+        "src": src,
+        "url": "https://finance.ifeng.com/c/8oe06Sjm0Sk",
+    }
+
+
+class TushareNews(unittest.TestCase):
+    """The news vendor serves what was published in the window, and says what it left out."""
+
+    def _news(self, fake, symbol="600519.SH", start="2025-11-01", end="2025-11-30"):
+        """The rendered ticker news, with the fake client standing in for the network."""
+        with mock.patch.object(tushare_news, "_client", return_value=fake):
+            return tushare_news.get_tushare_news(symbol, start, end)
+
+    def _global(self, fake, as_of="2025-11-30", look_back=None, limit=None):
+        """The rendered global news, with the fake client standing in for the network."""
+        with mock.patch.object(tushare_news, "_client", return_value=fake):
+            return tushare_news.get_tushare_global_news(as_of, look_back, limit)
+
+    def test_announcements_come_back_in_the_requested_window(self):
+        """Rows outside [start_date, end_date] are dropped."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251103", "窗口内的研报"),
+            _report_rc_row("20251031", "窗口之前的研报"),
+            _report_rc_row("20251201", "窗口之后的研报"),
+        ])
+        text = self._news(fake, start="2025-11-01", end="2025-11-30")
+        self.assertIn("窗口内的研报", text)
+        self.assertNotIn("窗口之前的研报", text)
+        self.assertNotIn("窗口之后的研报", text)
+
+    def test_a_row_keeps_its_title_and_date(self):
+        """The printed row carries the announcement date and title."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "贵州茅台：新起点，目标理性进取"),
+        ])
+        text = self._news(fake)
+        self.assertIn("### 贵州茅台：新起点，目标理性进取 (source: 招商证券)", text)
+        self.assertIn("2025-11-30", text)
+
+    def test_no_rows_raises_no_market_data(self):
+        """Empty result -> NoMarketDataError, not an empty string."""
+        fake = _FakeNews()
+        with self.assertRaises(NoMarketDataError):
+            self._news(fake)
+
+    def test_one_report_is_one_entry_however_many_quarters_it_covers(self):
+        """A report arrives as one row per forecast quarter; it is one entry."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "贵州茅台：新起点，目标理性进取", quarter="2027Q4", eps=76.96),
+            _report_rc_row("20251130", "贵州茅台：新起点，目标理性进取", quarter="2026Q4", eps=73.49),
+        ])
+        text = self._news(fake)
+        self.assertEqual(text.count("### 贵州茅台：新起点，目标理性进取 (source: 招商证券)"), 1)
+        # Both forecast quarters are in it: the report is not split into two.
+        self.assertIn("2027Q4", text)
+        self.assertIn("2026Q4", text)
+
+    def test_the_forecast_amounts_are_printed_in_millions(self):
+        """Tushare's forecast amounts are in 万元; the analyst reads them in millions."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "贵州茅台", op_rt=19682800.0, op_pr=12777600.0,
+                           tp=12766600.0, np=9230200.0),
+        ])
+        text = self._news(fake)
+        self.assertIn("revenue: 196828 CNY mn", text)
+        self.assertIn("operating profit: 127776 CNY mn", text)
+        self.assertIn("total profit: 127666 CNY mn", text)
+        self.assertIn("net profit: 92302 CNY mn", text)
+        # The 万元 figure itself is not printed: it reads as a dirty number.
+        self.assertNotIn("19682800", text)
+
+    def test_the_per_share_figures_stay_in_yuan(self):
+        """EPS and the target price are per-share figures: they stay in yuan."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "贵州茅台", eps=76.96, max_price=1800.0, min_price=1600.0),
+        ])
+        text = self._news(fake)
+        self.assertIn("eps: 76.96 CNY/share", text)
+        self.assertIn("target price: 1600.00-1800.00 CNY", text)
+
+    def test_a_forecast_the_broker_left_out_says_so(self):
+        """A missing forecast is not a zero: it says that the broker did not give it."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row("20251130", "贵州茅台", op_pr=None, max_price=None, min_price=None),
+        ])
+        text = self._news(fake)
+        self.assertIn("operating profit: n/a CNY mn", text)
+        self.assertIn("target price: n/a CNY", text)
+
+    def test_the_request_carries_the_window_and_the_tushare_spelling(self):
+        """The window is asked for: a query without one comes back at the row cap."""
+        fake = _FakeNews(report_rc=[_report_rc_row("20251130", "贵州茅台")])
+        self._news(fake, symbol="600519.sh", start="2025-11-01", end="2025-11-30")
+        asked = [params for name, params, _ in fake.calls if name == "report_rc"]
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(asked[0]["ts_code"], "600519.SH")
+        self.assertEqual(asked[0]["start_date"], "20251101")
+        self.assertEqual(asked[0]["end_date"], "20251130")
+
+    def test_the_request_asks_for_the_columns_the_vendor_reads(self):
+        """The field lists are the requests' contract, so their spelling is pinned here."""
+        fake = _FakeNews(report_rc=[_report_rc_row("20251130", "贵州茅台")])
+        self._news(fake)
+        asked = {name: fields for name, _, fields in fake.calls}
+        self.assertEqual(
+            asked["report_rc"],
+            "ts_code,name,report_date,report_title,org_name,quarter,rating,max_price,"
+            "min_price,eps,pe,roe,ev_ebitda,op_rt,op_pr,tp,np",
+        )
+        self.assertEqual(asked["major_news"], "title,pub_time,src,url")
+
+    def test_the_answer_is_limited_and_says_how_many_were_left_out(self):
+        """A truncated answer says what it left out: a silent cut reads as the whole."""
+        fake = _FakeNews(report_rc=[
+            _report_rc_row(f"202511{day:02d}", f"研报{day}") for day in range(1, 6)
+        ])
+        with mock.patch.object(tushare_news, "get_config", return_value={"news_article_limit": 2}):
+            text = self._news(fake)
+        self.assertEqual(text.count("### "), 2)
+        self.assertIn("3 more news entries were not shown", text)
+
+    def test_a_future_window_ends_on_the_as_of_date(self):
+        """Asking for tomorrow must not fetch tomorrow's report."""
+        today = FIXED_TODAY
+        tomorrow = today + timedelta(days=1)
+        fake = _FakeNews(report_rc=[_report_rc_row(today.strftime("%Y%m%d"), "今天的研报")])
+        # The vendor reads "today" from the clock; the clock is pinned here, so a run
+        # that crosses midnight cannot change the answer.
+        with mock.patch.object(tushare_client, "date", _FixedClock):
+            self._news(fake, start=today.isoformat(), end=tomorrow.isoformat())
+        asked = [params for name, params, _ in fake.calls if name == "report_rc"]
+        self.assertEqual(asked[0]["end_date"], today.strftime("%Y%m%d"))
+
+    def test_the_market_headlines_are_labelled_as_market_wide(self):
+        """The headline feed carries no ticker: its headlines are not about the instrument."""
+        fake = _FakeNews(
+            report_rc=[_report_rc_row("20251130", "贵州茅台")],
+            major_news=[_major_news_row("2025-11-27 23:58:13", "零跑董事长回应一汽入股")],
+        )
+        text = self._news(fake)
+        self.assertIn("零跑董事长回应一汽入股", text)
+        self.assertIn("market-wide headline", text)
+        self.assertIn("not about 600519.SH", text)
+
+    def test_a_headline_feed_that_cannot_be_served_whole_leaves_the_reports_intact(self):
+        """The headlines are a supplement: their failure must not take the reports down."""
+        fake = _FakeNews(
+            report_rc=[_report_rc_row("20251130", "贵州茅台")],
+            unavailable=["major_news"],
+        )
+        text = self._news(fake)
+        self.assertIn("贵州茅台", text)
+        self.assertIn("The market headlines were not available", text)
+
+    def test_the_global_news_covers_the_look_back_window(self):
+        """The window reaches back from the as-of date, and the rows are filtered on it."""
+        fake = _FakeNews(major_news=[
+            _major_news_row("2025-11-28 09:00:00", "窗口内的头条"),
+            _major_news_row("2025-11-20 09:00:00", "窗口之前的头条"),
+        ])
+        text = self._global(fake, as_of="2025-11-30", look_back=7)
+        self.assertIn("窗口内的头条", text)
+        self.assertNotIn("窗口之前的头条", text)
+        asked = [params for name, params, _ in fake.calls if name == "major_news"]
+        self.assertEqual(asked[0]["start_date"], "20251123")
+        self.assertEqual(asked[0]["end_date"], "20251130")
+
+    def test_the_global_news_header_matches_the_us_path(self):
+        """The analyst reads this answer in place of the Yahoo vendor's."""
+        fake = _FakeNews(major_news=[_major_news_row("2025-11-28 09:00:00", "宏观头条")])
+        text = self._global(fake, as_of="2025-11-30", look_back=7)
+        self.assertIn("## Global Market News, from 2025-11-23 to 2025-11-30:", text)
+
+    def test_the_global_news_defaults_come_from_the_engine_config(self):
+        """The window and the number of headlines come from the config when not given."""
+        fake = _FakeNews(major_news=[
+            _major_news_row(f"2025-11-{day:02d} 09:00:00", f"头条{day}") for day in (30, 29, 28)
+        ])
+        with mock.patch.object(tushare_news, "get_config",
+                               return_value={"global_news_lookback_days": 3,
+                                             "global_news_article_limit": 2}):
+            text = self._global(fake, as_of="2025-11-30")
+        self.assertIn("## Global Market News, from 2025-11-27 to 2025-11-30:", text)
+        self.assertEqual(text.count("### "), 2)
+        self.assertIn("1 more news entry was not shown", text)
+
+    def test_the_global_news_is_limited_and_says_how_many_were_left_out(self):
+        """A truncated answer says what it left out: a silent cut reads as the whole."""
+        fake = _FakeNews(major_news=[
+            _major_news_row(f"2025-11-{day:02d} 09:00:00", f"头条{day}") for day in (28, 27, 26)
+        ])
+        text = self._global(fake, as_of="2025-11-30", look_back=7, limit=2)
+        self.assertEqual(text.count("### "), 2)
+        self.assertIn("1 more news entry was not shown", text)
+
+    def test_the_global_news_says_when_the_window_holds_no_news(self):
+        """No headline in the window is an answer, not a failure."""
+        fake = _FakeNews(major_news=[])
+        text = self._global(fake, as_of="2025-11-30", look_back=7)
+        self.assertIn("No global news found between 2025-11-23 and 2025-11-30", text)
 
 
 if __name__ == "__main__":

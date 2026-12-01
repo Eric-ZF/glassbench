@@ -111,9 +111,12 @@ Measured `income` figures (元):
 
 Two things follow:
 
-1. **The amounts are year-to-date cumulative**, not per-quarter: 20250331 <
-   20250630 < 20250930. A single-quarter figure must be subtracted from the
-   previous cumulative period.
+1. **The amounts of the income statement and the cash-flow statement are
+   year-to-date cumulative**, not per-quarter: 20250331 < 20250630 < 20250930.
+   A single-quarter figure must be subtracted from the previous cumulative
+   period. **The balance sheet is the exception**: its amounts are the balances
+   as of the period end — a position, not a flow — so they are not cumulative
+   and nothing is subtracted from them.
 2. **A period announced after the as-of must be filtered out** (`ann_date <=
    as_of`). The values for periods announced before it are already the
    retroactively corrected ones, so a point-in-time study can trust the
