@@ -60,8 +60,8 @@ DAILY_BASIC_WINDOW_DAYS = 15
 # Tushare's statements are in yuan; the analyst reads the US path in millions.
 YUAN_PER_MILLION = 1e6
 
-# Tushare's 万 (ten thousand) is the unit of the share counts and the market
-# caps in daily_basic.
+# Tushare counts the share counts and the market caps in units of ten
+# thousand, so they are converted before they are printed.
 TEN_THOUSAND = 1e4
 
 # One entry per statement: the Tushare interface, the title the analyst reads,
@@ -458,7 +458,7 @@ def _amount(value: object) -> str:
 
 
 def _money(value: object) -> str:
-    """A market cap in the main currency unit, from Tushare's 万元."""
+    """A market cap in the main currency unit, from Tushare's unit of ten thousand."""
     number = _number(value)
     if number is None:
         return ""
@@ -466,7 +466,7 @@ def _money(value: object) -> str:
 
 
 def _shares(value: object) -> str:
-    """A share count in shares, from Tushare's 万股."""
+    """A share count in shares, from Tushare's unit of ten thousand."""
     number = _number(value)
     if number is None:
         return ""
