@@ -5,9 +5,9 @@ import os
 import urllib.request
 
 API = "https://api.tushare.pro"
-TOKEN = os.environ.get("TUSHARE_API_TOKEN") or os.environ.get("TUSHARE_TOKEN", "")
+TOKEN = (os.environ.get("TUSHARE_API_TOKEN") or os.environ.get("TUSHARE_TOKEN") or "").strip()
 if not TOKEN:
-    raise SystemExit("no token")
+    raise SystemExit("TUSHARE_TOKEN is not set: export it and run this again")
 
 
 def call(api_name, params=None):

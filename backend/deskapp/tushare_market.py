@@ -60,6 +60,9 @@ ADJ_FACTOR_FIELDS = "ts_code,trade_date,adj_factor"
 # Tushare counts volume in lots; one lot is a hundred shares.
 SHARES_PER_LOT = 100
 
+# The client this module uses, created on first use (see _client).
+_CLIENT: TushareClient | None = None
+
 
 def get_tushare_stock(
     symbol: Annotated[str, "ticker symbol of the company"],
@@ -117,6 +120,8 @@ def get_tushare_indicators(
 
     return (
         f"## {indicator} values from {before.isoformat()} to {as_of.isoformat()}:\n\n"
+        f"# The values are computed on the prices in CNY, adjusted with the factor in "
+        f"force on {as_of.isoformat()}, the same basis as the price table\n\n"
         + "".join(lines)
         + "\n\n"
         + INDICATOR_DESCRIPTIONS[indicator]
@@ -124,8 +129,17 @@ def get_tushare_indicators(
 
 
 def _client() -> TushareClient:
-    """A client for one answer. The token comes from the environment."""
-    return TushareClient()
+    """The client every call in this module goes through.
+
+    One client, not one per call: the client paces the calls against the
+    account's limit, and a client built per call would pace nothing. It is
+    created on first use, so the token is read from the environment after the
+    desk has loaded it.
+    """
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = TushareClient()
+    return _CLIENT
 
 
 def _fetch_window(ts_code: str, start: date, end: date) -> tuple[list[dict], list[dict]]:

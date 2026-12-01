@@ -34,12 +34,19 @@ disk cache: one window is fetched once and the rest of the day's runs read it
 from disk. The research-report feed is not cached -- a report published during
 the day must still be in a later run's answer, and that feed's quota is not
 the tight one.
+
+**A window that comes back at the feed's row cap is served with a note, not
+refused.** The feed keeps the newest rows and does not say how many it
+dropped, so the answer says what is known -- the cap the feed reached -- and
+says plainly that some headlines in the window may be missing. Refusing the
+answer instead would leave the analyst with nothing on a busy day, and the
+quota is too small to buy the whole window with a split: one day of headlines
+can exceed the cap on its own.
 """
 
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from pathlib import Path
 
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.errors import NoMarketDataError, VendorUnavailableError
@@ -60,9 +67,9 @@ MAJOR_NEWS_FIELDS = "title,pub_time,src,url"
 
 # The headline feed answers at most this many headlines per call and keeps the
 # newest ones. The client owns the cap: it splits a window that comes back at
-# the cap and merges the halves, and refuses to serve an answer it could not
-# fetch whole. So the rows that reach the vendor are the whole window, and the
-# vendor never has to claim that headlines are missing -- it cannot know it.
+# the cap once and merges the halves, and when even that cannot be split it
+# serves the rows it has and says the window may hold more. The client reports
+# the same number back when an answer comes back at it, and the answer quotes it.
 MAJOR_NEWS_CAP = ROW_CAPS["major_news"]
 
 # Tushare's forecast amounts are in 万元. The analyst reads the same scale as
@@ -73,6 +80,12 @@ WAN_TO_MILLION = 100.0
 DEFAULT_NEWS_LIMIT = 20
 DEFAULT_GLOBAL_LOOKBACK_DAYS = 7
 DEFAULT_GLOBAL_LIMIT = 10
+
+# The clients this module uses, created on first use (see _client and
+# _cached_client). One client each, not one per call: the client paces the
+# calls against the account's limit, and a client built per call paces nothing.
+_CLIENT: TushareClient | None = None
+_CACHED_CLIENT: TushareClient | None = None
 
 
 def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
@@ -91,7 +104,7 @@ def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
     as_of = _parse_date(clamp_as_of(end_date))
     start = _parse_date(start_date)
     limit = get_config().get("news_article_limit", DEFAULT_NEWS_LIMIT)
-    reports = _research_reports(_client(), ts_code, start, as_of)
+    reports, cap = _research_reports(_client(), ts_code, start, as_of)
     if not reports:
         raise NoMarketDataError(symbol, ts_code, _no_news_detail(ts_code, start, as_of))
     entries = reports[:limit]
@@ -101,6 +114,7 @@ def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
         entries,
         hidden,
         limit,
+        _cap_note(cap, "reports"),
     )
 
 
@@ -117,6 +131,9 @@ def get_tushare_global_news(
     day, 30 an hour and 20 a minute on this account, and the news analyst
     asks for the global news several times a run, so one window is fetched
     once and the rest of the day's runs read it from disk.
+
+    A window that comes back at the feed's cap is answered with the headlines
+    the feed kept and a note that says the window may hold more.
     """
     config = get_config()
     if look_back_days is None:
@@ -125,9 +142,11 @@ def get_tushare_global_news(
         limit = config.get("global_news_article_limit", DEFAULT_GLOBAL_LIMIT)
     as_of = _parse_date(clamp_as_of(as_of_date))
     start = as_of - timedelta(days=look_back_days)
-    rows = _headlines(_client(TUSHARE_CACHE_DIR), start, as_of)
+    rows, cap = _headlines(_cached_client(), start, as_of)
     if not rows:
-        return f"No global news found between {start.isoformat()} and {as_of.isoformat()}\n"
+        # What was checked is the market-wide headline feed: an empty answer says
+        # the feed had no headline for that window, not that the market was quiet.
+        return f"No market-wide headlines found between {start.isoformat()} and {as_of.isoformat()}\n"
     entries = [_render_headline(row) for row in rows[:limit]]
     hidden = len(rows) - len(entries)
     return _answer(
@@ -135,29 +154,52 @@ def get_tushare_global_news(
         entries,
         hidden,
         limit,
+        _cap_note(cap, "headlines"),
     )
 
 
-def _client(cache_dir: Path | None = None) -> TushareClient:
-    """A client for one answer. The token comes from the environment.
+def _client() -> TushareClient:
+    """The client the research reports go through.
 
-    ``cache_dir`` is the desk's own cache directory when the answers are worth
-    keeping on disk: the headline feed's quota is the tight one, and a window
-    it has already answered does not have to be asked for again.
+    One client for the module, not one per call: the client paces the calls
+    against the account's limit, and a client built per call paces nothing.
+    It is created on first use, so the token is read from the environment
+    after the desk has loaded it.
+
+    The research-report feed is not cached: a report published during the day
+    must still be in a later run's answer.
     """
-    return TushareClient(cache_dir=cache_dir)
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = TushareClient()
+    return _CLIENT
+
+
+def _cached_client() -> TushareClient:
+    """The client the market headlines go through: its answers are kept on disk.
+
+    The headline feed's quota is the tight one, and a window it has already
+    answered does not have to be asked for again.
+    """
+    global _CACHED_CLIENT
+    if _CACHED_CLIENT is None:
+        _CACHED_CLIENT = TushareClient(cache_dir=TUSHARE_CACHE_DIR)
+    return _CACHED_CLIENT
 
 
 def _research_reports(
     client: TushareClient, ts_code: str, start: date, as_of: date
-) -> list[str]:
+) -> tuple[list[str], int | None]:
     """The broker research reports about the ticker, one entry per report.
 
     The window is asked for, because a query without one comes back at the
     interface's row cap, and the rows that come back are filtered on their own
     date again: the answer the API gives is checked, not trusted.
+
+    The second value is the row cap the answer came back at, or None when the
+    answer was whole.
     """
-    rows = client.call(
+    rows, cap = client.call_capped(
         "report_rc",
         {
             "ts_code": ts_code,
@@ -167,22 +209,21 @@ def _research_reports(
         fields=REPORT_RC_FIELDS,
     )
     visible = [row for row in rows if _in_window(_report_date(row), start, as_of)]
-    return [_render_report(group) for group in _group_reports(visible)]
+    return [_render_report(group) for group in _group_reports(visible)], cap
 
 
-def _headlines(client: TushareClient, start: date, as_of: date) -> list[dict]:
+def _headlines(client: TushareClient, start: date, as_of: date) -> tuple[list[dict], int | None]:
     """The market-wide headlines published in the window.
 
     The feed carries no ticker, so its headlines are the market's rather than
     the instrument's. It answers at most ``MAJOR_NEWS_CAP`` headlines per call
     and keeps the newest ones; the client splits a window that comes back at
-    the cap and merges the halves, and refuses to serve an answer it could not
-    fetch whole. So the rows that come back are the whole window: a window
-    whose days are themselves at the cap comes back as a vendor error rather
-    than as a short answer, and the vendor never has to say that headlines are
-    missing -- it cannot know that any are.
+    the cap and merges the halves, and when the window cannot be split further
+    it serves the rows it has and reports the cap it reached. So the rows that
+    come back are the newest ones the feed kept, and the answer says when the
+    window may hold more than they do.
     """
-    rows = client.call(
+    rows, cap = client.call_capped(
         "major_news",
         {
             "start_date": start.strftime("%Y%m%d"),
@@ -193,7 +234,7 @@ def _headlines(client: TushareClient, start: date, as_of: date) -> list[dict]:
     dated = sorted(
         ((_pub_time(row), row) for row in rows), key=lambda pair: pair[0], reverse=True
     )
-    return [row for when, row in dated if _in_window(when.date(), start, as_of)]
+    return [row for when, row in dated if _in_window(when.date(), start, as_of)], cap
 
 
 def _group_reports(rows: list[dict]) -> list[list[dict]]:
@@ -238,7 +279,7 @@ def _render_quarter(row: dict) -> str:
         (
             _text(row.get("quarter")) or "n/a",
             _report_date(row).isoformat(),
-            f"rating: {_text(row.get('rating')) or 'n/a'}",
+            f"rating: {_rating(row.get('rating'))}",
             f"target price: {_target_price(row)}",
             f"eps: {_per_share(row.get('eps'))}",
             f"revenue: {_amount(row.get('op_rt'))}",
@@ -256,9 +297,9 @@ def _render_headline(row: dict) -> str:
     return f"### {title} (source: {src})\n{_pub_time(row).date().isoformat()} | market-wide headline\n\n"
 
 
-def _answer(header: str, entries: list[str], hidden: int, limit: int) -> str:
+def _answer(header: str, entries: list[str], hidden: int, limit: int, note: str = "") -> str:
     """The answer: the header, the entries, and what was left out of them."""
-    return f"{header}\n\n{''.join(entries)}{_truncation_note(hidden, limit)}"
+    return f"{header}\n\n{''.join(entries)}{_truncation_note(hidden, limit)}{note}"
 
 
 def _label(symbol: str, ts_code: str) -> str:
@@ -275,12 +316,38 @@ def _label(symbol: str, ts_code: str) -> str:
 def _no_news_detail(ts_code: str, start: date, as_of: date) -> str:
     """Why there is no news: the research-report feed had nothing for the window.
 
-    A feed that could not be served is a different fact -- it raises the
-    engine's "unavailable" error instead of this one -- so an absence of
-    reports is never read as an absence of news.
+    The feed carries broker research reports and nothing else, so what was
+    checked is the broker's research reports: an empty answer says there was no
+    research report, not that the instrument had no news. The announcements and
+    the headlines this account cannot read are a different matter, and saying
+    "no news" would be a claim about them that nothing here supports.
+
+    A feed that could not be served is a different fact again -- it raises the
+    engine's "unavailable" error instead of this one.
     """
     window = f"between {start.isoformat()} and {as_of.isoformat()}"
-    return f"tushare returned no news for {ts_code} {window}"
+    return (
+        f"tushare returned no broker research report for {ts_code} {window}: the "
+        f"report_rc feed carries broker research reports only, so this says nothing "
+        f"about the announcements and the headlines this account cannot read"
+    )
+
+
+def _cap_note(cap: int | None, noun: str) -> str:
+    """The note that says the feed's row cap may have cost the answer some rows.
+
+    The feed keeps the newest rows and does not say how many it dropped, so the
+    answer says what is known -- the cap it reached -- and says plainly that
+    the count of the missing rows is not known. An answer that hid the shortfall
+    would read as the whole window.
+    """
+    if cap is None:
+        return ""
+    return (
+        f"The feed came back at its cap of {cap} rows for this window, so some {noun} "
+        f"in the window may be missing; the feed keeps the newest rows and does not "
+        f"say how many it dropped.\n"
+    )
 
 
 def _truncation_note(hidden: int, limit: int) -> str:
@@ -335,6 +402,19 @@ def _number(value: object) -> float | None:
 def _text(value: object) -> str:
     """A text field, without the space around it."""
     return str(value).strip() if value is not None else ""
+
+
+def _rating(value: object) -> str:
+    """The broker's rating, or n/a when the broker gave none.
+
+    Tushare writes "无" (none) in the rating column when the broker published
+    no rating: it is the absence of a rating, not a rating called "none", and
+    an English report that prints it raw reads as a rating.
+    """
+    text = _text(value)
+    if not text or text == "无":
+        return "n/a"
+    return text
 
 
 def _report_date(row: dict) -> date:

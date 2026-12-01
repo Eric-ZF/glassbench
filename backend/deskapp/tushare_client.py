@@ -18,7 +18,16 @@ a permission the account already has.
 The client also owns the two things every vendor function would otherwise
 repeat: pacing the calls so the account stays under its limit, and caching the
 answers on disk. A cached entry that is empty or short of a column is treated
-as a miss, so a failed fetch cannot poison the cache forever.
+as a miss, so a failed fetch cannot poison the cache forever. The pacing only
+works if the same client serves every call, so the vendor modules hold one
+client each rather than building one per call.
+
+A window that comes back at the interface's row cap is not the whole window:
+the feed keeps the newest rows and says nothing about the rest. The client
+splits such a window once and merges the halves, and when even that cannot be
+split -- a single day that comes back at the cap -- it serves the rows it has
+and says that the window may hold more. A hard failure would leave the analyst
+with nothing; a short answer that says it is short is usable and honest.
 """
 
 from __future__ import annotations
@@ -53,6 +62,7 @@ TUSHARE_CACHE_DIR = ENGINE_STATE_DIR / "tushare_data_cache"
 # the smaller number wins: splitting earlier costs a few extra calls, splitting
 # later silently drops rows.
 ROW_CAPS = {
+    "adj_factor": 6000,    # the same 6000 as the daily bars it adjusts
     "anns_d": 2000,        # doc_id=176
     "balancesheet": 100,   # the statements answer at most 100 rows per call
     "cashflow": 100,
@@ -61,6 +71,24 @@ ROW_CAPS = {
     "income": 100,
     "major_news": 800,     # measured hard cap
     "report_rc": 3000,     # doc_id=292 says 3000; 5000 was measured
+}
+
+# How many times a window that came back at the row cap may be split. Every
+# level of splitting doubles the calls, and the tightest interface allows forty
+# calls a day: an unbounded split turns a window of seven days into fifteen
+# calls and a quota into a wall. One level still recovers a window that was
+# only a little too wide, and the answer says what the split could not get.
+MAX_SPLIT_DEPTH = 1
+
+# The seconds between two calls. Tushare's documented limit for most interfaces
+# is 500 calls a minute, which is 0.12 seconds apart.
+DEFAULT_MIN_INTERVAL = 0.12
+
+# The seconds between two calls of the interfaces whose own limit is tighter.
+# The headline feed allows 20 calls a minute on this account, so its calls are
+# spaced three seconds apart instead.
+MIN_INTERVALS = {
+    "major_news": 3.0,
 }
 
 # The API's answer when the token is missing or wrong.
@@ -72,11 +100,16 @@ RATE_LIMIT_CODES = {40003, 40202}
 # the server tells them apart in the message text.
 PERMISSION_CODES = {40203}
 
+# The words the server uses when the permission, not the quota, is the problem:
+# "您没有接口(news)访问权限". The quota message ("频率超限(40次/天)") carries none of
+# them, so the marker tells the two apart even when the server rewords the rest.
+PERMISSION_MARKER = "访问权限"
+
 # The words the server uses when the quota, not the permission, is the problem.
 # The permission message ("您没有接口(news)访问权限") carries none of them.
 QUOTA_WORDS = (
-    "频率超限", "频次超限", "次数超限", "调用超限", "超出限制",
-    "quota", "rate limit", "too many requests",
+    "频率超限", "频次超限", "次数超限", "调用超限", "超出限制", "超过限制",
+    "超出配额", "quota", "rate limit", "too many requests",
 )
 
 # The quota the server names, e.g. "40次/天" or "20 calls/minute".
@@ -109,7 +142,7 @@ class TushareClient:
     """One Tushare client: a token, a cache directory and the pace of the calls."""
 
     def __init__(self, token: str | None = None, cache_dir: Path | None = None,
-                 min_interval: float = 0.05) -> None:
+                 min_interval: float = DEFAULT_MIN_INTERVAL) -> None:
         self._token = (token or os.environ.get("TUSHARE_TOKEN") or "").strip()
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._min_interval = min_interval
@@ -120,9 +153,20 @@ class TushareClient:
         Raises NoMarketDataError / VendorUnavailableError / VendorNotConfiguredError.
         A response that does not carry every requested field is an error, not a
         row with a missing value."""
+        rows, _ = self.call_capped(api_name, params, fields)
+        return rows
+
+    def call_capped(self, api_name: str, params: dict, fields: str = "") -> tuple[list[dict], int | None]:
+        """The rows for one call, and the row cap the answer came back at.
+
+        The second value is None when the answer was whole, and the interface's
+        row cap when it was not: the feed keeps the newest rows and does not say
+        how many it dropped, so the caller says the window may hold more rather
+        than the whole answer failing.
+        """
         self._reject_a_blank_symbol(params)
         rows = self._fetch(api_name, params, fields)
-        return self._split_if_capped(api_name, params, fields, rows)
+        return self._split_if_capped(api_name, params, fields, rows, depth=0)
 
     # --- the request --------------------------------------------------------------------
     def _fetch(self, api_name: str, params: dict, fields: str) -> list[dict]:
@@ -137,9 +181,11 @@ class TushareClient:
         try:
             payload = self._post(api_name, params, fields)
         except requests.RequestException as exc:
+            # ``from None``: the original exception carries the request URL, and
+            # a traceback that escapes the router would print it unsanitised.
             raise VendorUnavailableError(
                 self._scrub(f"Tushare request failed for {api_name}: {exc}")
-            ) from exc
+            ) from None
         code, msg = _code_and_msg(payload)
         if code != 0:
             raise _error_for(code, self._scrub(msg), api_name)
@@ -154,9 +200,11 @@ class TushareClient:
                 f"Tushare answered {api_name} without the requested column(s) "
                 f"{', '.join(sorted(missing))}: the answer would be short"
             )
-        # Only a whole answer is worth keeping: an empty one or a truncated one
-        # (at the row cap) would serve a wrong answer later.
-        if rows and not _at_the_cap(api_name, len(items)):
+        # A whole answer is worth keeping, and so is one that came back at the
+        # row cap: the answer that is served says it is short, and keeping it
+        # saves the calls the tightest interface cannot spare. An empty answer
+        # is not kept: the window may fill up later.
+        if rows:
             self._write_cache(api_name, params, fields, response_fields, items)
         return rows
 
@@ -164,17 +212,18 @@ class TushareClient:
         """POST one request to Tushare and return the decoded answer."""
         import requests
 
-        self._pace()
+        self._pace(api_name)
         body = {"api_name": api_name, "token": self._token, "params": params, "fields": fields}
         res = requests.post(TUSHARE_API, json=body, timeout=30)
         res.raise_for_status()
         return res.json()
 
-    def _pace(self) -> None:
-        """Keep at least ``min_interval`` seconds between two requests."""
+    def _pace(self, api_name: str) -> None:
+        """Keep at least the interface's minimum interval between two requests."""
+        interval = MIN_INTERVALS.get(api_name, self._min_interval)
         now = time.monotonic()
         if self._last_request is not None:
-            wait = self._min_interval - (now - self._last_request)
+            wait = interval - (now - self._last_request)
             if wait > 0:
                 time.sleep(wait)
         self._last_request = time.monotonic()
@@ -230,30 +279,44 @@ class TushareClient:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
             # The rows are already in hand: a cache that cannot be written must
-            # not cost the caller its answer.
+            # not cost the caller its answer. A value the JSON encoder cannot
+            # write is a TypeError, not an OSError, and it must not escape here
+            # either.
             log.warning("Tushare cache write failed for %s: %s", api_name, exc)
 
     # --- the window that came back full ------------------------------------------------
-    def _split_if_capped(self, api_name: str, params: dict, fields: str, rows: list[dict]) -> list[dict]:
+    def _split_if_capped(self, api_name: str, params: dict, fields: str, rows: list[dict],
+                         depth: int) -> tuple[list[dict], int | None]:
         """A window that came back at the row cap is fetched in halves and merged.
 
         Splitting makes the answer independent of which end of the window the
-        server keeps: every half is small enough to come back whole.
+        server keeps: every half is small enough to come back whole. The split
+        is bounded (``MAX_SPLIT_DEPTH``), because every level doubles the calls
+        and the tightest interface allows forty calls a day.
+
+        A window that cannot be split further -- a single day that comes back at
+        the cap -- is served as it is: the feed keeps the newest rows, so the
+        rows in hand are the newest ones, and the answer says the window may
+        hold more.
         """
         if not _at_the_cap(api_name, len(rows)):
-            return rows
+            return rows, None
+        cap = ROW_CAPS.get(api_name)
         halves = _split_window(params)
-        if not halves:
-            raise VendorUnavailableError(
-                f"Tushare returned {len(rows)} rows for {api_name}, its row cap, and the "
-                f"request has no date window to split: the answer would be truncated"
-            )
+        if not halves or depth >= MAX_SPLIT_DEPTH:
+            return rows, cap
         merged: list[dict] = []
+        capped: int | None = None
         for half in halves:
-            merged.extend(self.call(api_name, half, fields))
-        return _dedupe(merged)
+            half_rows = self._fetch(api_name, half, fields)
+            half_rows, half_cap = self._split_if_capped(
+                api_name, half, fields, half_rows, depth + 1
+            )
+            merged.extend(half_rows)
+            capped = half_cap if capped is None else max(capped, half_cap)
+        return _dedupe(merged), capped
 
     def _reject_a_blank_symbol(self, params: dict) -> None:
         """A blank ts_code can only come back as no data, so it never reaches the API."""
@@ -392,15 +455,28 @@ def _error_for(code: int, msg: str, api_name: str) -> Exception:
             f"Tushare is throttling this account (code {code}); the call was not served"
         )
     if code in PERMISSION_CODES:
+        # The permission marker first: it is the one the server always writes,
+        # while the quota message is worded one way today and may be reworded
+        # tomorrow. Neither is guessed at: a message that matches neither says
+        # only that the server refused the call.
+        if _permission_denied(msg):
+            return VendorUnavailableError(
+                f"Tushare says this account has no permission for {api_name} (code {code}): {msg}"
+            )
         if _quota_exceeded(msg):
             return VendorUnavailableError(
                 f"Tushare says the call quota for {api_name} was exceeded (code {code}); "
                 f"{_quota_name(msg)}: {msg}"
             )
         return VendorUnavailableError(
-            f"Tushare says this account has no permission for {api_name} (code {code}): {msg}"
+            f"Tushare refused the call for {api_name} (code {code}): {msg}"
         )
     return VendorUnavailableError(f"Tushare returned code {code} for {api_name}: {msg}")
+
+
+def _permission_denied(msg: str) -> bool:
+    """Whether the server's message says the permission, not the quota, is missing."""
+    return PERMISSION_MARKER in msg
 
 
 def _quota_exceeded(msg: str) -> bool:

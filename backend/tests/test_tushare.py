@@ -72,6 +72,23 @@ class TushareSymbols(unittest.TestCase):
     def test_a_us_ticker_is_upper_cased_and_unchanged(self):
         self.assertEqual(tushare_symbols.tushare_symbol(" nvda "), "NVDA")
 
+    def test_the_yahoo_shanghai_spelling_becomes_the_tushare_one(self):
+        """.SS is Yahoo's spelling of a Shanghai listing; Tushare spells it .SH.
+
+        The two name one instrument, so they must not reach two different
+        vendors: the prices of the two paths are not the same numbers.
+        """
+        self.assertEqual(tushare_symbols.tushare_symbol("600519.SS"), "600519.SH")
+        self.assertEqual(tushare_symbols.tushare_symbol("600519.ss"), "600519.SH")
+
+    def test_a_blank_symbol_is_returned_unchanged(self):
+        """The blank is the client's to refuse: it turns it into the engine's "no data".
+
+        The symbol module must not raise or invent a code for it.
+        """
+        self.assertEqual(tushare_symbols.tushare_symbol("   "), "   ")
+        self.assertEqual(tushare_symbols.tushare_symbol(""), "")
+
 
 def _payload(fields, items):
     """A successful Tushare answer: the field names and the rows that go with them."""
@@ -261,6 +278,153 @@ class TushareClientCalls(unittest.TestCase):
                 self.assertEqual(len(got), len(rows), "the window is fetched in full")
                 self.assertEqual({row["n"] for row in got}, {n for _, n in rows})
                 self.assertEqual(len(calls), 3, "the capped window and its two halves")
+
+    def test_a_window_that_cannot_be_split_is_answered_with_the_cap_reported(self):
+        """One busy day exceeds the feed's cap on its own, so there is nothing to split.
+
+        The rows the feed kept are the newest ones, and the answer says the
+        window may hold more. Refusing it instead would leave the analyst with
+        nothing on a day the feed is busiest.
+        """
+        rows = _dated_rows(1000, date(2025, 1, 1), per_day=1000)
+        post, calls = _capped_server(rows, 800, "newest")
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        got, cap = client.call_capped("major_news", {"start_date": "20250101", "end_date": "20250101"})
+        self.assertEqual(len(got), 800, "the rows the feed kept are served")
+        self.assertEqual(cap, 800, "the answer says the feed came back at its cap")
+        self.assertEqual(len(calls), 1, "a window that cannot be split is not split")
+
+    def test_a_capped_window_is_split_only_once(self):
+        """The split is bounded: every level doubles the calls, and the quota is small.
+
+        A window whose halves are themselves at the cap costs three calls, not
+        fifteen: the answer is the newest rows of each half, and it says the
+        window may hold more.
+        """
+        rows = _dated_rows(8000, date(2025, 1, 1), per_day=1000)
+        post, calls = _capped_server(rows, 800, "newest")
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        got, cap = client.call_capped("major_news", {"start_date": "20250101", "end_date": "20250108"})
+        self.assertEqual(len(calls), 3, "the window and its two halves, and no deeper split")
+        self.assertEqual(cap, 800, "the answer says the feed came back at its cap")
+        self.assertEqual(len(got), 1600, "the newest rows of each half")
+
+    def test_a_whole_window_reports_no_cap(self):
+        """An answer that is whole must not claim that rows may be missing."""
+        rows = _dated_rows(100, date(2025, 1, 1))
+        post, calls = _capped_server(rows, 800, "newest")
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        got, cap = client.call_capped("major_news", {"start_date": "20250101", "end_date": "20250105"})
+        self.assertEqual(len(got), 100)
+        self.assertIsNone(cap, "the answer was whole")
+
+    def test_a_capped_answer_is_kept_on_disk(self):
+        """A short answer is worth keeping: the tightest interface cannot spare the call.
+
+        The answer that is served says it is short, so keeping it costs the
+        reader nothing and saves the account a call it cannot spare.
+        """
+        rows = _dated_rows(1000, date(2025, 1, 1), per_day=1000)
+        post, calls = _capped_server(rows, 800, "newest")
+        with tempfile.TemporaryDirectory() as tmp:
+            client = tushare_client.TushareClient(token="test-token", cache_dir=Path(tmp))
+            client._post = post
+            client.call("major_news", {"start_date": "20250101", "end_date": "20250101"})
+            cached = list(Path(tmp).glob("major_news-*.json"))
+            client.call("major_news", {"start_date": "20250101", "end_date": "20250101"})
+        self.assertEqual(len(cached), 1, "the capped answer was kept on disk")
+        self.assertEqual(len(calls), 1, "the second call was served from the cache")
+
+    def test_an_empty_answer_is_not_kept_on_disk(self):
+        """An empty window may fill up later, so it is not kept."""
+        with tempfile.TemporaryDirectory() as tmp:
+            client, transport = _client([_payload(["ts_code"], [])], cache_dir=Path(tmp))
+            client.call("daily", {"ts_code": "600519.SH"})
+            cached = list(Path(tmp).glob("daily-*.json"))
+        self.assertEqual(cached, [], "an empty answer was not written to the cache")
+
+    def test_a_cache_that_cannot_be_written_does_not_cost_the_answer(self):
+        """A value the JSON encoder cannot write must not escape as a TypeError.
+
+        The rows are already in hand when the cache is written, so a cache that
+        cannot be written must not cost the caller its answer.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            client, _ = _client([_payload(["ts_code"], [["600519.SH"]])], cache_dir=Path(tmp))
+            rows = client.call("daily", {"ts_code": "600519.SH"})
+            # A row carrying a value JSON cannot write: the cache write must not raise.
+            client._write_cache("daily", {"ts_code": "600519.SH"}, "ts_code",
+                                ["ts_code"], [["600519.SH"], ["a", {1, 2}]])
+        self.assertEqual(rows, [{"ts_code": "600519.SH"}])
+
+    def test_the_adjustment_factors_have_a_row_cap(self):
+        """Without a cap a long factor window would be truncated silently."""
+        self.assertEqual(tushare_client.ROW_CAPS["adj_factor"], 6000)
+        self.assertTrue(tushare_client._at_the_cap("adj_factor", 6000))
+
+    def test_a_refusal_the_client_cannot_classify_says_only_that_the_server_refused_it(self):
+        """40203 covers two failures; a message that says neither is neither.
+
+        The client must not assert a permission problem it cannot support: an
+        operator who read "no permission" would go and buy a permission the
+        account may well have.
+        """
+        client, _ = _client([_error(40203, "抱歉，此接口当前不可用")])
+        with self.assertRaises(VendorUnavailableError) as caught:
+            client.call("major_news", {"start_date": "20251101", "end_date": "20251130"})
+        message = str(caught.exception)
+        self.assertIn("refused the call", message)
+        self.assertIn("40203", message)
+        self.assertNotIn("permission", message.lower())
+        self.assertNotIn("quota", message.lower())
+
+    def test_the_other_spellings_of_the_quota_message_are_read_as_the_quota(self):
+        """The server words a spent quota in more than one way."""
+        for server_text in ("抱歉，您访问接口(major_news)超出配额(40次/天)",
+                            "抱歉，您访问接口(major_news)超过限制(40次/天)"):
+            with self.subTest(text=server_text):
+                client, _ = _client([_error(40203, server_text)])
+                with self.assertRaises(VendorUnavailableError) as caught:
+                    client.call("major_news", {"start_date": "20251101", "end_date": "20251130"})
+                message = str(caught.exception)
+                self.assertIn("quota", message.lower())
+                self.assertNotIn("permission", message.lower())
+
+    def test_the_transport_failure_does_not_keep_the_original_exception(self):
+        """A traceback that escapes the router must not print the request URL."""
+        client, _ = _client([requests.Timeout("timed out")])
+        with self.assertRaises(VendorUnavailableError) as caught:
+            client.call("daily", {"ts_code": "600519.SH"})
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_the_pacing_survives_across_calls(self):
+        """Two calls through one client are spaced: the client keeps the last request.
+
+        A client built per call would pace nothing, which is why the vendor
+        modules hold one client each.
+        """
+        with mock.patch("requests.post") as post:
+            post.return_value.json.return_value = _payload(["ts_code"], [["600519.SH"]])
+            client = tushare_client.TushareClient(token="test-token")
+            with mock.patch.object(tushare_client.time, "sleep") as sleep:
+                client.call("daily", {"ts_code": "600519.SH"})
+                client.call("daily", {"ts_code": "600519.SH"})
+        self.assertEqual(sleep.call_count, 1, "the second call waited for the first")
+        self.assertAlmostEqual(sleep.call_args.args[0], 0.12, places=2,
+                               msg="Tushare allows 500 calls a minute")
+
+    def test_the_headline_feed_is_paced_at_its_own_rate(self):
+        """The headline feed allows 20 calls a minute; its calls are spaced wider."""
+        with mock.patch("requests.post") as post:
+            post.return_value.json.return_value = _payload(["title"], [["a headline"]])
+            client = tushare_client.TushareClient(token="test-token")
+            with mock.patch.object(tushare_client.time, "sleep") as sleep:
+                client.call("major_news", {"start_date": "20251101", "end_date": "20251130"})
+                client.call("major_news", {"start_date": "20251101", "end_date": "20251130"})
+        self.assertAlmostEqual(sleep.call_args.args[0], 3.0, places=1)
 
     def test_clamp_as_of_passes_a_past_date_through(self):
         """clamp_as_of('2025-11-25') == '2025-11-25'."""
@@ -677,6 +841,16 @@ class TushareIndicators(unittest.TestCase):
         self.assertIn("## close_10_ema values from 2024-05-11 to 2024-06-10:", text)
         self.assertIn("2024-06-10: 100.0", text)
 
+    def test_the_indicator_table_names_the_adjustment_basis(self):
+        """The indicator values are computed on the as-of prices, and the answer says so.
+
+        An analyst comparing an indicator with the price table cannot tell the
+        two are on the same basis unless the answer states the basis.
+        """
+        text = self._indicators(self._flat_market())
+        self.assertIn("adjusted with the factor in force on 2024-06-10", text)
+        self.assertIn("same basis as the price table", text)
+
     def test_a_day_the_market_was_closed_is_marked_as_such(self):
         """A calendar day with no bar is not a missing value: it is not a trading day."""
         text = self._indicators(self._flat_market())
@@ -908,6 +1082,35 @@ class TushareStatements(unittest.TestCase):
         self.assertIn("year-to-date cumulative", income)
         self.assertIn("year-to-date cumulative", cash)
 
+    def test_the_balance_sheet_rows_say_the_amounts_are_a_position(self):
+        """A balance sheet's amounts are a position at the period end, not a flow.
+
+        Labelling its rows "(3 months)" says the figures cover a quarter of
+        activity, which is a claim about the amounts that is not true.
+        """
+        fake = _FakeStatements(
+            balancesheet=[_report_row("20240331", "20240430", total_assets=304_738_184_929.86)],
+        )
+        with mock.patch.object(tushare_statements, "_client", return_value=fake):
+            balance = tushare_statements.get_tushare_balance_sheet("600519.SH", "quarterly", "2024-06-10")
+        self.assertIn("2024-03-31 (as of period end)", balance)
+        self.assertNotIn("(3 months)", balance)
+
+    def test_the_header_does_not_claim_every_statement_is_the_corrected_version(self):
+        """The correction flag was sampled on the income statement alone.
+
+        So the header says the values are the ones Tushare holds, which may have
+        been corrected since they were first published: it does not claim that
+        the corrected version of every statement is what is served.
+        """
+        fake = _FakeStatements(income=[
+            _report_row("20240331", "20240430", revenue=51_943_450_583.77),
+        ])
+        text = self._income(fake)
+        self.assertIn("may have been corrected since they were first published", text)
+        self.assertNotIn("Tushare serves each report's", text)
+        self.assertNotIn("corrected version", text)
+
     def test_each_row_states_the_span_its_figures_cover(self):
         """The span of a row is never left to be inferred, as in the US path.
 
@@ -1112,6 +1315,28 @@ class TushareFundamentals(unittest.TestCase):
         self.assertIn("(announced 2024-04-30)", text)
         self.assertIn("30.41%", text)
 
+    def test_a_missing_fundamental_is_printed_as_not_available(self):
+        """A field with no value must be visible: a line that is not printed is absent.
+
+        A missing ratio dropped from the answer is a figure the analyst cannot
+        see at all, and a line that is missing reads as a zero.
+        """
+        fake = _FakeStatements(fina_indicator=[
+            _report_row("20240331", "20240430", roe=30.41),
+        ])
+        text = self._fundamentals(fake)
+        self.assertIn("Net Margin (announced 2024-04-30): n/a%", text)
+        self.assertIn("Current Ratio (announced 2024-04-30): n/a", text)
+        self.assertIn("EPS (announced 2024-04-30): n/a CNY/share", text)
+
+    def test_a_missing_market_snapshot_field_is_printed_as_not_available(self):
+        """The market snapshot's fields are printed whatever the answer holds."""
+        fake = _FakeStatements(daily_basic=[_daily_basic_row("20240610", pe_ttm=20.0949)])
+        text = self._fundamentals(fake)
+        self.assertIn("Market Cap (as of 2024-06-10): n/a CNY", text)
+        self.assertIn("Total Shares (as of 2024-06-10): n/a shares", text)
+        self.assertIn("PE Ratio TTM (as of 2024-06-10): 20.09", text)
+
     def test_a_report_announced_after_the_as_of_date_is_not_used(self):
         """The latest report the analyst could have seen wins over a later announcement."""
         fake = _FakeStatements(fina_indicator=[
@@ -1189,12 +1414,13 @@ class _FakeNews:
     outside the window the analyst asked for.
     """
 
-    def __init__(self, report_rc=(), major_news=(), unavailable=()):
+    def __init__(self, report_rc=(), major_news=(), unavailable=(), capped=()):
         self.rows = {
             "report_rc": [dict(row) for row in report_rc],
             "major_news": [dict(row) for row in major_news],
         }
         self.unavailable = set(unavailable)
+        self.capped = set(capped)
         self.calls = []
 
     def call(self, api_name, params, fields=""):
@@ -1204,6 +1430,16 @@ class _FakeNews:
         if api_name not in self.rows:
             raise AssertionError(f"the news vendor asked for an unexpected interface: {api_name}")
         return [dict(row) for row in self.rows[api_name]]
+
+    def call_capped(self, api_name, params, fields=""):
+        """The rows, and the row cap the answer came back at.
+
+        A capped interface is one the feed answered at its row cap: the rows it
+        kept are the newest ones and the window may hold more.
+        """
+        rows = self.call(api_name, params, fields)
+        cap = tushare_client.ROW_CAPS.get(api_name) if api_name in self.capped else None
+        return rows, cap
 
 
 def _report_rc_row(report_date, report_title, org_name="招商证券", quarter="2026Q4", **values):
@@ -1251,7 +1487,7 @@ class TushareNews(unittest.TestCase):
 
     def _global(self, fake, as_of="2025-11-30", look_back=None, limit=None):
         """The rendered global news, with the fake client standing in for the network."""
-        with mock.patch.object(tushare_news, "_client", return_value=fake):
+        with mock.patch.object(tushare_news, "_cached_client", return_value=fake):
             return tushare_news.get_tushare_global_news(as_of, look_back, limit)
 
     def test_announcements_come_back_in_the_requested_window(self):
@@ -1302,11 +1538,21 @@ class TushareNews(unittest.TestCase):
             self._news(fake)
 
     def test_an_empty_window_with_a_served_feed_reads_as_an_absence(self):
-        """The report feed answered and had nothing: that is a fact about the instrument."""
+        """The report feed answered and had nothing: that is a fact about the feed.
+
+        The feed carries broker research reports and nothing else, so what was
+        checked is the broker's research reports. The message must not say
+        "no news": the announcements and the headlines this account cannot read
+        are a different matter, and the analyst is told the data is unavailable
+        rather than that the company had no news.
+        """
         fake = _FakeNews(report_rc=[], major_news=[])
         with self.assertRaises(NoMarketDataError) as caught:
             self._news(fake)
-        self.assertIn("returned no news", str(caught.exception))
+        message = str(caught.exception)
+        self.assertIn("no broker research report", message)
+        self.assertIn("report_rc", message)
+        self.assertNotIn("returned no news", message)
 
     def test_one_report_is_one_entry_however_many_quarters_it_covers(self):
         """A report arrives as one row per forecast quarter; it is one entry."""
@@ -1492,6 +1738,45 @@ class TushareNews(unittest.TestCase):
         self.assertNotIn("may be missing", text)
         self.assertNotIn("at most 800", text)
 
+    def test_a_capped_feed_is_answered_and_says_what_may_be_missing(self):
+        """A window at the feed's cap is an answer with a note, not a failure.
+
+        On a busy day one day of headlines exceeds the cap, so there is no
+        window left to split. The answer serves the headlines the feed kept and
+        says that some of the window's headlines may be missing -- and says that
+        the count of the missing ones is not known.
+        """
+        fake = _FakeNews(
+            major_news=[_major_news_row("2025-11-27 23:58:13", "头条")],
+            capped=["major_news"],
+        )
+        text = self._global(fake, as_of="2025-11-27", look_back=7)
+        self.assertIn("头条", text)
+        self.assertIn("came back at its cap of 800 rows", text)
+        self.assertIn("may be missing", text)
+        self.assertIn("does not say how many it dropped", text)
+
+    def test_a_capped_research_report_window_says_what_may_be_missing(self):
+        """The ticker feed says it too: a short answer must not read as the whole."""
+        fake = _FakeNews(
+            report_rc=[_report_rc_row("20251130", "贵州茅台")],
+            capped=["report_rc"],
+        )
+        text = self._news(fake)
+        self.assertIn("贵州茅台", text)
+        self.assertIn("came back at its cap of 3000 rows", text)
+        self.assertIn("may be missing", text)
+
+    def test_a_rating_the_broker_did_not_give_is_printed_as_not_available(self):
+        """Tushare writes "无" for a missing rating; it is the absence of one.
+
+        An English report that prints it raw reads as a rating called "none".
+        """
+        fake = _FakeNews(report_rc=[_report_rc_row("20251130", "贵州茅台", rating="无")])
+        text = self._news(fake)
+        self.assertIn("rating: n/a", text)
+        self.assertNotIn("无", text)
+
     def test_a_global_feed_that_cannot_be_served_whole_is_not_served_short(self):
         """The client's raise is the honest signal: a cut feed is not served as if it were whole."""
         fake = _FakeNews(major_news=[], unavailable=["major_news"])
@@ -1540,10 +1825,15 @@ class TushareNews(unittest.TestCase):
         self.assertIn("1 more news entry was not shown", text)
 
     def test_the_global_news_says_when_the_window_holds_no_news(self):
-        """No headline in the window is an answer, not a failure."""
+        """No headline in the window is an answer, not a failure.
+
+        What was checked is the market-wide headline feed, so the answer says
+        that: it must not claim the market was quiet.
+        """
         fake = _FakeNews(major_news=[])
         text = self._global(fake, as_of="2025-11-30", look_back=7)
-        self.assertIn("No global news found between 2025-11-23 and 2025-11-30", text)
+        self.assertIn("No market-wide headlines found between 2025-11-23 and 2025-11-30", text)
+        self.assertNotIn("No global news found", text)
 
     def test_the_global_news_is_fetched_once_and_read_from_the_cache_afterwards(self):
         """The headline feed allows 40 calls a day; a second window must not cost one.
@@ -1563,6 +1853,7 @@ class TushareNews(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(tushare_news, "TUSHARE_CACHE_DIR", Path(tmp)), \
+                    mock.patch.object(tushare_news, "_CACHED_CLIENT", None), \
                     mock.patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token"}), \
                     mock.patch.object(tushare_client.TushareClient, "_post", post):
                 first = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
@@ -1776,6 +2067,16 @@ class RunVariant(unittest.TestCase):
         """A US ticker with no variant runs as it always has."""
         self.assertEqual(self.variants_asked_for(["AAPL", "NVDA"]), ["", ""])
 
+    def test_the_yahoo_shanghai_spelling_takes_the_tushare_path(self):
+        """The two spellings name one instrument, so they must not reach two vendors.
+
+        Yahoo's .SS spelling is what the engine's own symbols.py uses for
+        Shanghai, and what the desk's own answers quote back. Serving it from
+        Yahoo and .SH from Tushare would put two different vintages of the same
+        company in front of the analyst.
+        """
+        self.assertEqual(self.variants_asked_for(["600519.SS"]), ["tushare_cn"])
+
     def test_an_unknown_variant_is_refused_the_way_the_backtest_refuses_one(self):
         """The run path refuses an unknown variant exactly like the backtest path does."""
         with self.assertRaises(HTTPException) as run_error:
@@ -1789,6 +2090,98 @@ class RunVariant(unittest.TestCase):
         self.assertEqual(run_error.exception.status_code, backtest_error.exception.status_code)
         self.assertEqual(run_error.exception.detail, backtest_error.exception.detail)
         self.manager.submit.assert_not_called()
+
+
+class BacktestVariant(unittest.TestCase):
+    """A backtest takes the same path a New run takes.
+
+    A backtest runs every ticker through one variant, so the A-share path can
+    only be applied when every ticker is an A-share.
+    """
+
+    def setUp(self):
+        from deskapp import api
+
+        self.api = api
+        self.backtests = mock.Mock()
+        self.backtests.create.return_value = {"id": "bt-1"}
+        patcher = mock.patch.object(api, "backtests", self.backtests)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The trading calendar is fetched from Yahoo; the backtest's dates are
+        # not what this test is about.
+        dates = mock.patch.object(api, "weekly_dates", return_value=["2024-01-05", "2024-01-12"])
+        dates.start()
+        self.addCleanup(dates.stop)
+
+    def _variant(self, tickers, variant=""):
+        """The variant a backtest on these tickers was created with."""
+        self.api.create_backtest(self.api.BacktestRequest(
+            name="t", tickers=list(tickers), start="2024-01-05", end="2024-02-02",
+            budget_usd=1.0, variant=variant))
+        return self.backtests.create.call_args.kwargs.get("variant")
+
+    def test_a_backtest_on_an_a_share_takes_the_tushare_path(self):
+        """The same ticker must not behave differently in the two entry points.
+
+        A backtest on 600519.SH with no variant of its own went to Yahoo and
+        came back with nothing, while a New run on it took the Tushare path.
+        """
+        self.assertEqual(self._variant(["600519.SH"]), "tushare_cn")
+
+    def test_a_backtest_on_the_yahoo_shanghai_spelling_takes_the_tushare_path(self):
+        self.assertEqual(self._variant(["600519.SS"]), "tushare_cn")
+
+    def test_a_backtest_on_a_us_ticker_keeps_the_stock_framework(self):
+        self.assertEqual(self._variant(["AAPL", "NVDA"]), "")
+
+    def test_a_backtest_that_mixes_an_a_share_with_another_market_is_refused(self):
+        """One vendor cannot serve both, so the backtest is refused rather than half-served."""
+        with self.assertRaises(HTTPException) as caught:
+            self._variant(["600519.SH", "AAPL"])
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("600519.SH", caught.exception.detail)
+        self.backtests.create.assert_not_called()
+
+    def test_a_named_variant_still_wins_on_the_backtest_path(self):
+        """A named variant is the caller's choice, as it is on the New-run path."""
+        self.assertEqual(self._variant(["600519.SH"], "units_labeled"), "units_labeled")
+
+
+class OneClientPerModule(unittest.TestCase):
+    """Every call in a vendor module goes through one client.
+
+    The client paces the calls against the account's limit, and it does that by
+    keeping the time of its last request: a client built per call has no last
+    request, so it never waits and the pacing never runs.
+    """
+
+    def test_the_market_module_builds_one_client(self):
+        with mock.patch.object(tushare_market, "_CLIENT", None), \
+                mock.patch.object(tushare_market, "TushareClient") as client_class:
+            client_class.return_value = _FakeMarket(
+                daily=_weekday_bars(date(2024, 6, 10), 5),
+                factors=_weekday_factors(date(2024, 6, 10), 5))
+            tushare_market.get_tushare_stock("600519.SH", "2024-06-03", "2024-06-10")
+            tushare_market.get_tushare_stock("600519.SH", "2024-06-03", "2024-06-10")
+        self.assertEqual(client_class.call_count, 1, "the module built one client, not one per call")
+
+    def test_the_statements_module_builds_one_client(self):
+        with mock.patch.object(tushare_statements, "_CLIENT", None), \
+                mock.patch.object(tushare_statements, "TushareClient") as client_class:
+            client_class.return_value = _FakeStatements(
+                income=[_report_row("20240331", "20240430", revenue=51_943_450_583.77)])
+            tushare_statements.get_tushare_income_statement("600519.SH", "quarterly", "2024-06-10")
+            tushare_statements.get_tushare_income_statement("600519.SH", "quarterly", "2024-06-10")
+        self.assertEqual(client_class.call_count, 1, "the module built one client, not one per call")
+
+    def test_the_news_module_builds_one_client_for_the_research_reports(self):
+        with mock.patch.object(tushare_news, "_CLIENT", None), \
+                mock.patch.object(tushare_news, "TushareClient") as client_class:
+            client_class.return_value = _FakeNews(report_rc=[_report_rc_row("20251130", "贵州茅台")])
+            tushare_news.get_tushare_news("600519.SH", "2025-11-01", "2025-11-30")
+            tushare_news.get_tushare_news("600519.SH", "2025-11-01", "2025-11-30")
+        self.assertEqual(client_class.call_count, 1, "the module built one client, not one per call")
 
 
 if __name__ == "__main__":

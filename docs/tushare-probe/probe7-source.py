@@ -1,17 +1,13 @@
 """P0 probe #7: exact field count of report_rc under a capped response vs a
-narrow one, plus which rows survive the cap. Read-only; token from .env."""
+narrow one, plus which rows survive the cap. Read-only; token from the environment."""
 import json
-import pathlib
+import os
 import urllib.request
 
 API = "https://api.tushare.pro"
-TOKEN = ""
-for _line in (pathlib.Path(__file__).resolve().parents[2] / ".env").read_text(encoding="utf-8").splitlines():
-    if _line.startswith("TUSHARE_TOKEN="):
-        TOKEN = _line.split("=", 1)[1].strip().strip('"')
-        break
+TOKEN = (os.environ.get("TUSHARE_TOKEN") or "").strip()
 if not TOKEN:
-    raise SystemExit("no token in .env")
+    raise SystemExit("TUSHARE_TOKEN is not set: export it and run this again")
 
 
 def call(api_name, params=None, fields=""):

@@ -20,8 +20,9 @@ One interface difference matters to a reader who compares the two markets: a US
 10-Q covers three months, while Tushare's income statement and cash-flow
 figures are **year-to-date cumulative** for every period. The balance sheet is
 a position rather than a flow, so its figures are the balances as of the
-period end. Each row names the span it covers, so an A-share quarter is not
-read as a US quarter.
+period end, and its rows say so rather than claiming a span of months. Every
+row names the span its figures cover, so an A-share quarter is not read as a
+US quarter.
 
 The date parameters are not the same on every interface, which was measured
 rather than recalled (see ``docs/tushare-field-map.md``): on the three
@@ -68,6 +69,9 @@ YUAN_PER_MILLION = 1e6
 # Tushare counts the share counts and the market caps in units of ten
 # thousand, so they are converted before they are printed.
 TEN_THOUSAND = 1e4
+
+# The client this module uses, created on first use (see _client).
+_CLIENT: TushareClient | None = None
 
 # One entry per statement: the Tushare interface, the title the analyst reads,
 # and the line items to print with the label each carries. The field names are
@@ -186,8 +190,17 @@ def get_tushare_fundamentals(ticker: str, as_of_date: str | None = None) -> str:
 
 
 def _client() -> TushareClient:
-    """A client for one answer. The token comes from the environment."""
-    return TushareClient()
+    """The client every call in this module goes through.
+
+    One client, not one per call: the client paces the calls against the
+    account's limit, and a client built per call would pace nothing. It is
+    created on first use, so the token is read from the environment after the
+    desk has loaded it.
+    """
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = TushareClient()
+    return _CLIENT
 
 
 def _statement(kind: str, ticker: str, freq: str, as_of_date: str | None) -> str:
@@ -276,9 +289,9 @@ def _render_statement(
         f"# {spec['title']} for {ts_code} ({freq} report periods, each row stating the "
         f"span it covers),\n# CNY in millions unless the row says otherwise\n"
         f"# Tushare {spec['api_name']} announced on or before {as_of.isoformat()}, "
-        f"at the values Tushare holds for those reports\n"
-        f"# {amounts}; Tushare serves each "
-        f"report's\n# corrected version, so a figure may differ from the value first published.\n\n"
+        f"at the values Tushare holds for those\n# reports, which may have been corrected "
+        f"since they were first published\n"
+        f"# {amounts}\n\n"
     )
     header_row = ",".join(
         ("Period End", "Announced", *(label for _, label in spec["columns"]))
@@ -287,7 +300,7 @@ def _render_statement(
     for row in rows:
         end = _end_date(row)
         cells = [
-            f"{end.isoformat()}{_span(end)}",
+            f"{end.isoformat()}{_span(end, spec['api_name'])}",
             _ann_date(row).isoformat(),
             *(_amount(row.get(name)) for name, _ in spec["columns"]),
         ]
@@ -295,14 +308,20 @@ def _render_statement(
     return header + "\n".join(lines) + "\n"
 
 
-def _span(end: date) -> str:
+def _span(end: date, api_name: str = "") -> str:
     """The span a report period covers, named the way the US path names it.
 
     A report period ends in the month of the year it covers to date, so a report
     ending 03-31 covers three months and one ending 12-31 covers twelve. The US
     path writes the same span beside the period end (" (3 months)"), so a reader
     never has to infer what a column's figures cover.
+
+    A balance sheet is a position, not a flow: its amounts are the balances as
+    of the period end, so a row of it says so rather than claiming a span of
+    months it does not cover.
     """
+    if api_name == "balancesheet":
+        return " (as of period end)"
     return f" ({end.month} months)"
 
 
@@ -382,13 +401,18 @@ def _render_fundamentals(
         )
         fields.extend(_reported_fields(reported, announced))
     header.append("# Money is in the main currency unit (CNY).")
-    body = [f"{label}: {value}" for label, value in fields if value]
+    body = [f"{label}: {value}" for label, value in fields]
     return "\n".join(header) + "\n\n" + "\n".join(body) + "\n"
 
 
 def _snapshot_fields(snapshot: dict, trade: str) -> list[tuple[str, str]]:
-    """The market snapshot's fields, each labelled with the trading day it belongs to."""
-    fields = [
+    """The market snapshot's fields, each labelled with the trading day it belongs to.
+
+    A field the answer does not carry is printed as "n/a": a line that is
+    missing is a field the analyst cannot see at all, and a missing figure
+    reads as a zero.
+    """
+    return [
         (f"Market Cap (as of {trade})", _money(snapshot.get("total_mv"))),
         (f"Circulating Market Cap (as of {trade})", _money(snapshot.get("circ_mv"))),
         (f"Total Shares (as of {trade})", _shares(snapshot.get("total_share"))),
@@ -398,12 +422,11 @@ def _snapshot_fields(snapshot: dict, trade: str) -> list[tuple[str, str]]:
         (f"Turnover Rate (as of {trade})", _percent(snapshot.get("turnover_rate"))),
         (f"Dividend Yield TTM (as of {trade})", _percent(snapshot.get("dv_ttm"))),
     ]
-    return [(label, value) for label, value in fields if value]
 
 
 def _reported_fields(reported: dict, announced: str) -> list[tuple[str, str]]:
     """The reported fundamentals' fields, each labelled with its announcement date."""
-    fields = [
+    return [
         (f"Return on Equity (announced {announced})", _percent(reported.get("roe"))),
         (f"Return on Equity, Diluted (announced {announced})", _percent(reported.get("roe_dt"))),
         (f"Gross Margin (announced {announced})", _percent(reported.get("grossprofit_margin"))),
@@ -415,7 +438,6 @@ def _reported_fields(reported: dict, announced: str) -> list[tuple[str, str]]:
         (f"Book Value per Share (announced {announced})", _per_share(reported.get("bps"))),
         (f"Operating Cash Flow per Share (announced {announced})", _per_share(reported.get("ocfps"))),
     ]
-    return [(label, value) for label, value in fields if value]
 
 
 def _announced_by(row: dict, as_of: date) -> bool:
@@ -488,7 +510,7 @@ def _money(value: object) -> str:
     """A market cap in the main currency unit, from Tushare's unit of ten thousand."""
     number = _number(value)
     if number is None:
-        return ""
+        return "n/a CNY"
     return f"{number * TEN_THOUSAND:.0f} CNY"
 
 
@@ -496,7 +518,7 @@ def _shares(value: object) -> str:
     """A share count in shares, from Tushare's unit of ten thousand."""
     number = _number(value)
     if number is None:
-        return ""
+        return "n/a shares"
     return f"{number * TEN_THOUSAND:.0f} shares"
 
 
@@ -504,7 +526,7 @@ def _ratio(value: object) -> str:
     """A ratio, dimensionless."""
     number = _number(value)
     if number is None:
-        return ""
+        return "n/a"
     return f"{number:.2f}"
 
 
@@ -512,7 +534,7 @@ def _percent(value: object) -> str:
     """A percentage, which Tushare already gives in percent."""
     number = _number(value)
     if number is None:
-        return ""
+        return "n/a%"
     return f"{number:.2f}%"
 
 
@@ -520,7 +542,7 @@ def _per_share(value: object) -> str:
     """A per-share figure, in the main currency unit per share."""
     number = _number(value)
     if number is None:
-        return ""
+        return "n/a CNY/share"
     return f"{number:.2f} CNY/share"
 
 

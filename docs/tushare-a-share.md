@@ -41,9 +41,9 @@ Tushare has no equivalent for them:
 | `get_prediction_markets` | Polymarket | market-implied odds for US-centric topics. |
 | `get_insider_transactions` | Yahoo | Yahoo has no A-share insider filings; the answer says so. |
 
-The US path is untouched. A ticker that is not `.SH` / `.SZ` runs the stock framework
-(Yahoo, SEC EDGAR) exactly as before; the Tushare variant is only ever chosen for an
-A-share ticker.
+The US path is untouched. A ticker that is not `.SH` / `.SZ` / `.SS` runs the stock
+framework (Yahoo, SEC EDGAR) exactly as before; the Tushare variant is only ever chosen
+for an A-share ticker.
 
 ---
 
@@ -96,7 +96,7 @@ In **New run**:
 - **Analysts**: any subset. All of them run on the Tushare path.
 
 **There is no variant picker in the dialog.** The ticker decides: a ticker ending in
-`.SH` or `.SZ` is routed to `tushare_cn`, and anything else to the stock framework
+`.SH`, `.SZ` or `.SS` is routed to `tushare_cn`, and anything else to the stock framework
 (`backend/deskapp/api.py`, `_run_variant`).
 
 So the suffix is not decoration — it is the switch:
@@ -105,8 +105,33 @@ So the suffix is not decoration — it is the switch:
 |---|---|
 | `600519.SH` | A-share path (Tushare) |
 | `000001.SZ` | A-share path (Tushare) |
+| `600519.SS` | A-share path (Tushare) — Yahoo's spelling of the same Shanghai listing; the code reaches Tushare as `600519.SH` |
 | `600519` (bare code) | **stock framework** — a bare code is not exchange-qualified, and Tushare cannot infer the exchange from it either |
 | `NVDA` | stock framework (Yahoo / SEC EDGAR) |
+
+**Why `.SS` goes to Tushare too.** `.SS` is Yahoo's spelling of a Shanghai listing (the
+engine's own `symbols.py` rewrites `.SH` into `.SS` for Yahoo), and the desk's own
+answers quote it back — the insider-transaction block says
+`No insider transactions reported for symbol '600519.SS'`. The two spellings name **one
+instrument**, and the two paths do not price it the same way: the A-share path prices on
+the as-of adjustment basis and the Yahoo path prices today. Serving one spelling from
+Tushare and the other from Yahoo would put two different vintages of one company in front
+of the analyst without saying so.
+
+The review of this branch offered two ways out — refuse a `.SS` ticker, or warn about it.
+Neither was chosen, because both leave the instrument split:
+
+- **Refusing** takes away a ticker that works today and teaches the user a spelling rule
+  before it teaches them anything about the data.
+- **Warning** still serves the other vendor, so the warning is the only thing standing
+  between the analyst and a differently-priced answer.
+
+So the desk does the third thing: the `.SS` spelling is rewritten into Tushare's `.SH`
+and takes the A-share path, exactly like `.SH` does. The answers name both spellings
+(`600519.SH (from 600519.SS)`), so the reader can see which ticker they asked about and
+which code answered. The cost is that a Shanghai listing can no longer be run through
+the Yahoo path from the desk — which is the branch's point: an A-share is analysed
+through the vendor that serves A-shares.
 
 **How to confirm a run took the A-share path.** The run's record carries the variant:
 the Database page shows it as *Tushare A 股*, and `/api/runs/<id>/events` carries
@@ -115,6 +140,21 @@ Tushare tables are unmistakable — the price table's header
 (`# Prices in CNY, adjusted with the factor in force on <date>`), the fundamentals
 header (`# Company Fundamentals for 600519.SH`) and the news header
 (`## 600519.SH News, from ... to ...`).
+
+### 3.1 Backtests take the same path
+
+A backtest applies the same rule as a New run: a backtest on an A-share ticker with no
+variant of its own takes the Tushare path (`backend/deskapp/api.py`,
+`_backtest_variant`). Before this was fixed, the same ticker behaved differently in the
+two entry points — a New run on `600519.SH` went to Tushare, while a backtest on
+`600519.SH` went to Yahoo and came back with nothing.
+
+A backtest runs **every ticker through one variant**, so the rule can only be applied
+when every ticker is an A-share. A backtest that mixes an A-share with another market is
+**refused** with a message asking for the two to be split, rather than half-served: one
+vendor cannot serve both, and the stock framework's answer for an A-share is a different
+vintage of the same company. A variant named in the backtest's variant picker always
+wins, as it does on the New-run path.
 
 ---
 
@@ -138,10 +178,14 @@ The desk does not surface the correction flag: the vendor asks for `ann_date` an
 line items, not `update_flag`. The caveat is printed in the two header lines
 instead, and those are the lines to look for when reviewing an old run:
 
-- the statement table's header — *"Tushare serves each report's corrected version, so
-  a figure may differ from the value first published"*;
+- the statement table's header — *"at the values Tushare holds for those reports, which
+  may have been corrected since they were first published"*;
 - the fundamentals block's — *"The reported figures are the values Tushare holds for
   that report; the interface does not report whether a figure was later corrected."*
+
+The statement header says "may have been corrected" rather than "is the corrected
+version": the flag was sampled on `income` alone, so the desk knows the corrected
+version is what `income` serves and does not know it for the other two statements.
 
 `fina_indicator` — the interface behind the reported fundamentals (ROE, margins,
 EPS, book value per share) — has **no `update_flag` at all**. It cannot tell you that
@@ -172,8 +216,10 @@ single-quarter figure has to be subtracted from the previous cumulative period. 
 balance sheet is the exception — its figures are the balances as of the period end, a
 position rather than a flow, and nothing is subtracted from them.
 
-The tables say so on every row (`2024-03-31 (3 months)`, `2024-06-30 (6 months)`), so
-a quarter is never silently read as a US quarter.
+The tables say so on every row: the two flow statements print the span their figures
+cover (`2024-03-31 (3 months)`, `2024-06-30 (6 months)`) and the balance sheet prints
+`(as of period end)`, so a quarter is never silently read as a US quarter and a balance
+is never read as a flow.
 
 ### 4.4 The two markets are not on the same vintage
 
@@ -240,6 +286,9 @@ Consequences:
   the run date does not rewrite the history the analyst sees.
 - The table names the basis it used: `# Prices in CNY, adjusted with the factor in
   force on <as-of date>`.
+- The **indicator values are computed on those same adjusted prices**, and the
+  indicator answer says so — otherwise an analyst comparing an indicator with the
+  price table cannot tell the two are on one basis.
 - Volume is converted: Tushare's `vol` is in lots (手, 100 shares) where the Yahoo
   path's `Volume` is in shares. The table says which.
 - A frame whose last bar is more than **20 calendar days** before the as-of date is
@@ -261,7 +310,7 @@ run can say.
 | **Retail sentiment** (StockTwits, Reddit) | those services list US tickers; a Chinese code has no stream and no cashtag | the sentiment analyst's social blocks come back empty — `<stocktwits unavailable: HTTPError>` or `<no Reddit posts found mentioning 600519.SH across ...>`; its news block is Tushare's broker research reports, the ticker feed |
 | **Insider transactions** | not a Tushare interface | the tool stays on Yahoo: `No insider transactions reported for symbol '600519.SS'` |
 | **China macro data** | FRED and Polymarket are not routed to Tushare | US macro series and market-implied odds; no Chinese macro |
-| **Hong Kong stocks** | Tushare spells its Hong Kong codes with five digits, zero-padded (`00700.HK`), where the Yahoo path uses four (`0700.HK`); a wrong code comes back as **no rows**, not as an error | the Hong Kong market is **not available on this path**: only `.SH` and `.SZ` tickers take it (§3), so a `.HK` ticker runs the Yahoo path, and it needs Yahoo's four-digit spelling |
+| **Hong Kong stocks** | Tushare spells its Hong Kong codes with five digits, zero-padded (`00700.HK`), where the Yahoo path uses four (`0700.HK`); a wrong code comes back as **no rows**, not as an error | the Hong Kong market is **not available on this path**: only `.SH`, `.SZ` and `.SS` tickers take it (§3), so a `.HK` ticker runs the Yahoo path, and it needs Yahoo's four-digit spelling |
 
 ### 6.1 The row caps, the call quotas and the disk cache
 
@@ -273,29 +322,66 @@ the instrument. The global answer says "market-wide headline" on every line.
 **Row caps.** A response that comes back at the interface's cap is not the whole
 window, so the client splits the date window in half and asks again for each half,
 then merges the halves: the answer no longer depends on which end of the window the
-server kept. The caps are:
+server kept. The split is **bounded to one level** — every level doubles the calls, and
+the tightest interface allows forty calls a day — so a window costs at most three
+calls. The caps are:
 
 | Interface | Rows per call | Where the number comes from |
 |---|---|---|
 | `major_news` | 800 | **measured** — a 2-day, a 9-day and an 11-month window all came back at exactly 800 |
 | `report_rc` | 3000 | the documentation's 单次最大3000条; **5000** was measured on this account, so the desk splits at the smaller number |
+| `daily`, `adj_factor`, `daily_basic` | 6000 | the documentation (the field map's §1.2 table); the desk's own windows are far narrower, so this cap is a safety net |
+| `income`, `balancesheet`, `cashflow` | 100 | the documentation; the statements are asked for one report period at a time, so they never come near it |
 | `anns_d` | 2000 | the documentation; the desk cannot read this interface at all (no permission) |
 
 The headline feed keeps the **newest** rows, so widening the window does not recover
 older headlines. The research-report feed is always asked with a date window, because
 a query without one comes back at the interface's cap.
 
+**A window that cannot be split is answered, not refused.** One busy day can exceed
+the feed's cap on its own — the probe measured a two-day window at exactly 800 rows,
+all of them inside a single 13-hour stretch on 2025-11-27 — so there is no smaller
+window left to ask for. The desk serves the rows the feed kept (the newest ones) and
+**says in the answer that some headlines in the window may be missing**:
+
+> The feed came back at its cap of 800 rows for this window, so some headlines in the
+> window may be missing; the feed keeps the newest rows and does not say how many it
+> dropped.
+
+The count of the missing rows is not knowable — the feed does not report it — and the
+answer says so rather than guessing. The answer also says how many of the rows it
+holds were not shown, because of the article limit (`N more news entries were not
+shown (the limit is 10)`).
+
 **Call quotas — the headline feed is the fragile one.** On this account `major_news`
-allows **40 calls a day, 30 an hour and 20 a minute**. The live run called the global
-news seven times, and the server refused the later ones — with `频率超限(40次/天)`,
-`频率超限(20次/分钟)` and `频率超限(30次/小时)` — so the rest of that run's global news
-came back unavailable. So:
+allows **40 calls a day, 30 an hour and 20 a minute**. In the live run the global news
+was called seven times and **every one of those calls failed, the first one included**
+— the server answered with `频率超限(40次/天)`, `频率超限(20次/分钟)` and
+`频率超限(30次/小时)` — so that run's global news came back unavailable throughout.
+
+**Buying more quota does not fix it, and the reason is in the probe output.** The split
+was the wall: every level of it doubled the calls, so a seven-day window cost up to
+1+2+4+8 = 15 calls and a fourteen-day window up to 31. One run used six distinct
+windows, so a single run could need 90–190 calls against a cap of forty a day. And
+because one busy day exceeds the cap by itself, no amount of quota would let the desk
+fetch the window whole — the split would bottom out at a one-day window and there would
+be nothing left to split.
+
+So the desk now spends at most three calls on a window, and answers the windows it
+cannot fetch whole with the rows the feed kept and a note that says what may be
+missing. What is left of the quota problem:
 
 - the **research-report feed is the reliable one** — it is the ticker feed, and its
   quota is not the tight one;
 - the **headline feed goes unavailable** once its quota is spent, and the run then
   reports the global news as unavailable rather than inventing it;
-- the ways out are **buying more quota** for the account, or **using the reports**.
+- the ways out are **buying more quota** for the account, and **using the reports**.
+
+**The pacing.** The client spaces its calls: at least 0.12 s apart for the ordinary
+interfaces (Tushare's documented 500 calls a minute) and at least 3 s apart for the
+headline feed (its own 20 calls a minute). Each vendor module holds **one** client, so
+the spacing survives from one call to the next — a client built per call would pace
+nothing.
 
 **The disk cache.** The client can keep the answers it fetches on disk, and the global
 news path is the one that does: it uses the desk's own cache directory under the
@@ -324,6 +410,12 @@ On the A-share path this is what a ticker Tushare does not know, a report period
 no announcement by the as-of date, a news window with no research report, and a price
 frame that is stale all look like.
 
+The ticker feed's empty answer names what was actually checked — *no broker research
+report* — because that feed (`report_rc`) carries broker research reports and nothing
+else. The absence of a research report is not the absence of news: the announcements
+and the headlines this account cannot read are a different matter, and the analyst is
+told the data is unavailable rather than that the company had no news.
+
 **Unavailable** — the vendor could not be served: the account was throttled, the
 network failed, the account has no permission for the interface, or the interface's
 call quota was spent:
@@ -334,10 +426,11 @@ DATA_UNAVAILABLE: no configured vendor could serve get_income_statement right no
 
 A missing permission shows up here, not as an empty table. The run continues and the
 agent is told the data is unavailable; it does not silently fall back to another
-provider. The message carries the server's own reason, and the two reasons are
-different problems with different fixes: a spent quota says the quota was exceeded
-and names it (`the quota it named is 40 calls/day`), while a missing permission says
-that the account has no access to the interface.
+provider. The message carries the server's own reason, and the reasons are different
+problems with different fixes: a spent quota says the quota was exceeded and names it
+(`the quota it named is 40 calls/day`), a missing permission says that the account has
+no access to the interface, and a refusal the desk cannot classify says only that the
+server refused the call — it never guesses at a reason it cannot support.
 
 **Not configured** — the token is missing from the environment, or the API rejected
 it. This is a setup problem, not a data problem: the router re-raises it and the run
@@ -350,23 +443,30 @@ not-configured error, check §2 first.
 
 **The caveats that apply to every A-share run:**
 
-1. The statement figures are the **current, corrected** versions of those report
-   periods — not the versions as published (§4.1). The reported indicator ratios
-   carry no correction signal at all (§4.1).
+1. The statement figures are the **current values** of those report periods — the ones
+   Tushare holds today, which may have been corrected since they were first published
+   — not the versions as published (§4.1). The reported indicator ratios carry no
+   correction signal at all (§4.1).
 2. The announcement date on each figure is the vintage of the **announcement** only
    (§4.2).
 3. The income and cash-flow figures are **year-to-date cumulative**; the balance
    sheet's are balances at the period end (§4.3).
 4. The prices are on the **as-of adjustment basis**, and a factor published after the
-   as-of date was not used (§5).
+   as-of date was not used (§5). The indicator values are computed on those same
+   adjusted prices, and the indicator header says so (§5).
 5. The news feed has **no announcements and no report bodies**; the ticker feed carries
    the broker research reports and the global feed the market-wide headlines (§6).
 6. The social sentiment and insider-transaction inputs are **empty** (§6).
 7. It is **not comparable with a US run** on the same footing (§4.4).
 8. The global headlines may be **a day old**: the disk cache has no expiry, so a
    window that ends today keeps serving the morning's headlines (§6.1).
-9. Every figure is on Tushare's own scale — the units and the conversions are in
-   §4.5, and the tables carry their own labels.
+9. The global headlines may be **a short answer**: when the feed comes back at its
+   800-row cap the answer says that some headlines in the window may be missing,
+   because the feed keeps the newest rows and does not say how many it dropped
+   (§6.1).
+10. Every figure is on Tushare's own scale — the units and the conversions are in
+    §4.5, and the tables carry their own labels. A field the answer does not carry is
+    printed as `n/a`, never as a zero and never left out.
 
 **Cost and time.** One sequential Tushare call took a median of **1.5 s**
 (10 calls, 1.2–4.7 s) and the client sustains roughly **30–50 calls/minute**; an
@@ -374,6 +474,12 @@ A-share run makes several calls per instrument (bars, factors, three statements,
 snapshot, an indicator row, the reports), so the data part of a run is measured in
 minutes, not seconds. The account's concurrency ceiling is untested — no two calls
 were ever in flight during the probe.
+
+**One deviation from the plan, on the frontend.** The plan said the frontend would not
+be touched. `frontend/src/components/RunFilters.tsx` was changed by one line: the
+variant's **label** (`Tushare A 股`) was added to `VARIANT_LABELS`, so the Database page
+shows the name instead of the raw variant id (`tushare_cn`). Nothing else in the
+frontend changed.
 
 ---
 

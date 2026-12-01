@@ -132,18 +132,49 @@ def list_frameworks():
 
 
 # --- runs -------------------------------------------------------------------
-# An A-share ticker ends in .SH (Shanghai) or .SZ (Shenzhen). A run on one with no variant of its
-# own takes the Tushare path: its prices, statements, indicators and reports come from the vendor
-# that serves A-share data.
-A_SHARE_SUFFIXES = (".SH", ".SZ")
+# An A-share ticker ends in .SH (Shanghai), .SZ (Shenzhen) or .SS (Yahoo's spelling of Shanghai).
+# A run on one with no variant of its own takes the Tushare path: its prices, statements,
+# indicators and reports come from the vendor that serves A-share data. The .SS spelling is routed
+# the same way as .SH, because the two name the same instrument: serving one of them from Yahoo
+# and the other from Tushare would hand the analyst two different sets of numbers for one company.
+A_SHARE_SUFFIXES = (".SH", ".SZ", ".SS")
 TUSHARE_VARIANT = "tushare_cn"
+
+
+def _is_a_share(ticker: str) -> bool:
+    """Whether a ticker names an A-share listing."""
+    return ticker.upper().endswith(A_SHARE_SUFFIXES)
 
 
 def _run_variant(ticker: str, requested: str) -> str:
     """The variant one run uses: the one the caller named, or the A-share path for an A-share ticker."""
     if requested:
         return requested
-    return TUSHARE_VARIANT if ticker.upper().endswith(A_SHARE_SUFFIXES) else ""
+    return TUSHARE_VARIANT if _is_a_share(ticker) else ""
+
+
+def _backtest_variant(tickers: list[str], requested: str) -> str:
+    """The variant a backtest uses: the one the caller named, or the A-share path.
+
+    A backtest runs every ticker through one variant, so the A-share path can
+    only be applied when every ticker is an A-share. A backtest that mixes an
+    A-share with another market is refused rather than quietly served: one
+    vendor cannot serve both, and the stock framework's answer for an A-share
+    is a different vintage of the same company.
+    """
+    if requested:
+        return requested
+    a_shares = [ticker for ticker in tickers if _is_a_share(ticker)]
+    if not a_shares:
+        return ""
+    if len(a_shares) < len(tickers):
+        raise HTTPException(
+            400,
+            "A backtest runs every ticker through one vendor, so it cannot mix an A-share "
+            f"({', '.join(a_shares)}) with another market: split the A-share tickers into "
+            "their own backtest, or name a variant for all of them.",
+        )
+    return TUSHARE_VARIANT
 
 
 @app.post("/api/runs")
@@ -378,16 +409,21 @@ class BacktestRequest(BaseModel):
 def create_backtest(req: BacktestRequest):
     if req.end <= req.start:
         raise HTTPException(400, "End date must be after start date")
+    if req.variant not in VARIANTS:
+        raise HTTPException(400, f"Unknown variant '{req.variant}'")
+    # A backtest on an A-share ticker takes the Tushare path, as a New run does:
+    # the same ticker must not behave differently in the two entry points. The
+    # variant is settled before the trading calendar is fetched, so a refused
+    # backtest costs no request.
+    variant = _backtest_variant(req.tickers, req.variant)
     try:
         grid = weekly_dates(req.start, req.end)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    if req.variant not in VARIANTS:
-        raise HTTPException(400, f"Unknown variant '{req.variant}'")
     dates = sample_evenly(grid, req.sample) if req.sample else grid
     return backtests.create(req.name, req.tickers, dates, req.analysts, req.depth, req.deep_model, req.quick_model,
                             req.budget_usd, grid={"frequency": "weekly", "start": req.start, "end": req.end,
-                                                  "grid_size": len(grid), "sample": req.sample}, variant=req.variant)
+                                                  "grid_size": len(grid), "sample": req.sample}, variant=variant)
 
 
 @app.get("/api/backtests")

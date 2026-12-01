@@ -17,9 +17,10 @@ the fix round). Every file contains field names, sample rows and API messages on
 token is never printed and does not appear in any of them. To re-run: the probe script
 with `TUSHARE_TOKEN=<token> python3 -I backend/tools/tushare_probe.py`, probe 3 with
 `TUSHARE_TOKEN=<token> python3 -I docs/tushare-probe/probe3-source.py`, and probes 4b, 5,
-6 and 7 with `python3 -I docs/tushare-probe/probe4b-source.py` (and the same for the
-others) — those four read the repo's `.env` themselves. The only change made to the
-copied sources is the `.env` path in probes 4b, 5, 6 and 7, which now resolves relative
-to the repo root instead of the absolute `/projects/glassbench/.env`; probe 3 reads the
-token from the environment and was copied unchanged, and everything else is
+6 and 7 the same way (`TUSHARE_TOKEN=<token> python3 -I docs/tushare-probe/probe4b-source.py`,
+and the same for the others). Every script reads the token from the `TUSHARE_TOKEN`
+environment variable and stops with a clear message when it is not set; none of them
+reads the repository's `.env` by path any more, so they do not depend on where the
+repository lives. The only change made to the copied sources is that token source: probe 3
+read the token from the environment and was copied unchanged, and everything else is
 byte-identical to the scripts that produced the outputs.
