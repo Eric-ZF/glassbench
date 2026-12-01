@@ -276,16 +276,15 @@ Expected: `ImportError: cannot import name 'tushare_client'`
 
 - 从 `tradingagents.dataflows.errors` 导入三个错误类型（该模块无副作用，可直接 import）
 - 实现 `clamp_as_of(date_str)`：`YYYY-MM-DD` 原样返回；`None` → 今天；**在未来的日期 → 今天**（Task 4 与 Task 5 都调它，不要各写一份）
-- `_post(api_name, params) -> dict`：用 `requests.post(TUSHARE_API, json={...}, timeout=30)`，body 里带 `{"api_name":..., "token":..., "params":..., "fields":""}`
-- `call(api_name, params)`：走缓存 → `_post` → 按 `code` 分派
-- 缓存：`<cache_dir>/<api_name>-<md5(params)>.json`，存 `{"fields":..., "items":[...]}`；`cache_dir` 为 None 时不缓存
+- `_post(api_name, params, fields="") -> dict`：用 `requests.post(TUSHARE_API, json={...}, timeout=30)`，body 里带 `{"api_name":..., "token":..., "params":..., "fields":fields}`
+- `call(api_name, params, fields="")`：走缓存 → `_post` → 按 `code` 分派。**`fields` 必须一路传下去**（`_post`、缓存键都要带）
+- 缓存：`<cache_dir>/<api_name>-<md5(params+fields)>.json`，存 `{"fields":..., "items":[...]}`；`cache_dir` 为 None 时不缓存。**缓存键必须包含 `fields`**——同一组 params 用不同字段集请求，返回的列不同，共用缓存键会串数据
 - 限流：`min_interval` 秒的最小请求间隔（`time.monotonic()` 比较），间隔不足则 `time.sleep` 补足
 - 缓存文件为空或字段不全 → 视为 miss，重新请求（照 `vendors/yahoo/ohlcv.py` 的防毒化处理）
 - 任何异常消息里不出现 token
-- **撞上限就二分日期窗口再查**（P0 实测 `major_news` 硬上限 800 行、`report_rc` 5000 行）：`call()` 发现返回行数 ≥ 该 api 的上限时，把 `start_date`/`end_date` 各切一半重查，递归到每段都低于上限，合并去重后返回。**这样与"服务端保留最早还是最新的行"无关**——每段都能完整取回。上限值放在 per-api 常量表里（`major_news` 800、`report_rc` 5000、`anns_d` 2000）
-- **字段集要显式请求**：P0 实测 `report_rc` 的**默认列集在探测当天变过**（14 → 16 → 21 字段），与行数上限无关——所以默认集不可依赖 → `call()` 接受可选的 `fields` 参数，由调用方列出所需字段，并按响应里实际返回的 `fields` 读值
-
-**Tushare 条数上限的处理**（Review Focus #3）：在 `call` 的返回处检查条数——若 `len(items)` 命中该 api 的上限（日线类 6000、报表类 100，取自 Task 1 映射表），**不静默返回**，抛 `VendorUnavailableError`，消息写明"命中接口条数上限，需要分页"。
+- **撞上限就二分日期窗口再查**：`call()` 发现返回行数 ≥ 该 api 的上限时，把 `start_date`/`end_date` 各切一半重查，递归到每段都低于上限，合并去重后返回。**这样与"服务端保留最早还是最新的行"无关**——每段都能完整取回
+- **上限阈值取偏小的那个**：文档口径与实测不一致时用**文档值**（`report_rc` 文档 3000 / 实测 5000 → 取 **3000**）。分割得早只是多几次调用，分割得晚就是静默丢数据——两者不对称，只能往保守的一边偏。已知上限：`major_news` 800（实测硬上限）、`report_rc` 3000（文档）、`anns_d` 2000（文档）
+- **字段集要显式请求**：P0 实测 `report_rc` 的**默认列集在探测当天变过**（14 → 16 → 21 字段），与行数上限无关——所以默认集不可依赖 → 调用方列出所需字段，并按响应里实际返回的 `fields` 读值
 
 - [ ] **Step 4: 运行测试确认通过**
 
@@ -505,7 +504,7 @@ Expected: `ImportError: cannot import name 'tushare_news'`
 - **字段语义（doc_id=292 权威口径，别按名字猜）**：`op_rt`=预测营业收入、`op_pr`=预测营业利润、`tp`=预测利润总额、`np`=预测净利润，**这四个单位都是万元**；`eps`=预测每股收益（元）；`rating`=卖方评级（字符串，如"强烈推荐"）；`max_price`/`min_price`=预测最高/最低目标价（元，**常为 null**）；`op_pr` 也常为 null
 - **单位必须换算**：万元在茅台这种标的上是 8 位数（19406300 万元 = 1940.63 亿），小盘股是 6 位数 → 渲染时统一折算成**亿元**并写明，否则分析师会把它当脏数据
 - **必须带日期区间**：`report_rc` 不带 `start_date`/`end_date` 会撞条数上限；加上区间后 600519.SH 一个月是 68 行
-- **日期过滤**：`report_date <= end_date`（与 `as_of` 同一时点口径）
+- **日期过滤**：请求参数用 `end_date = as_of`，并且对返回行再按 `report_date <= as_of` 过滤一次（`as_of` 经 `clamp_as_of` 处理）。请求参数里的 `end_date` 和过滤用的 `as_of` 是同一个日期，别混用
 - 输出表格：`Date | Org | Title | Rating | Target | EPS`，标题截断到 200 字符
 - 最多 `limit` 条，超出截断但**必须在返回文本末尾写明**"还有 N 条未显示"（不静默截断）
 - 无行 → `NoMarketDataError`
