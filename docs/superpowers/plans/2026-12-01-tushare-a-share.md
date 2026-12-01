@@ -263,6 +263,23 @@ git commit -m "Tushare vendor: normalize symbols to the ts_code spelling the API
 
     def test_the_cache_key_separates_different_parameters(self):
         # same api_name, different params -> two transport calls
+
+    def test_the_cache_key_separates_different_field_lists(self):
+        """Same params, different field list -> two transport calls.
+        The rows carry different columns, so one cache entry cannot serve both."""
+
+    def test_a_response_at_the_row_cap_is_fetched_in_split_windows(self):
+        """A capped response is re-queried in half-windows and the rows merged.
+        Splitting is independent of which end the server keeps."""
+
+    def test_clamp_as_of_passes_a_past_date_through(self):
+        """clamp_as_of('2025-11-25') == '2025-11-25'."""
+
+    def test_clamp_as_of_replaces_a_future_date_with_today(self):
+        """A future as-of must never pull in data published after the run."""
+
+    def test_clamp_as_of_defaults_to_today(self):
+        """clamp_as_of(None) is today's date."""
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
