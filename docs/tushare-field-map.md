@@ -11,8 +11,15 @@ body and this file disagree, this file is right.
   the `TUSHARE_TOKEN` environment variable and is never printed).
 - Probe run: 2026-12-01, ticker `600519.SH` (贵州茅台), account with the full
   interface set.
-- Raw output: `.superpowers/sdd/2026-12-01-tushare-a-share/probe1-output.txt`
-  and `.../probe2-output.txt` (workspace scratch, not committed).
+- Raw output: **`docs/tushare-probe/`** — every probe output quoted below is
+  committed there, next to the script that produced it (see
+  `docs/tushare-probe/README.md`).
+- Official docs (authoritative where they disagree with a probe output):
+  `report_rc` <https://tushare.pro/document/2?doc_id=292> ·
+  `anns_d` <https://tushare.pro/document/2?doc_id=176> ·
+  `research_report` <https://tushare.pro/document/2?doc_id=415> ·
+  `daily_basic` <https://tushare.pro/document/2?doc_id=32> ·
+  points/permission table <https://tushare.pro/document/1?doc_id=290>.
 
 ---
 
@@ -29,7 +36,7 @@ they bound the **report period** (`end_date`).
 | `income` / `balancesheet` / `cashflow` | **announcement date** (`ann_date`) | works — one report period | 100 (per the plan; not hit) |
 | `fina_indicator` | **report period end** (`end_date`) | works — one report period | 100 (per the plan; not hit) |
 | `daily` / `adj_factor` | trading date (`trade_date`) | n/a | 6000 (per the plan; not hit) |
-| `daily_basic` | n/a — ask for one `trade_date` | n/a | n/a |
+| `daily_basic` | **trading date** — one `trade_date`, or a `start_date`/`end_date` window (measured, probe6) | n/a | 6000 (doc) |
 | `trade_cal` | calendar date (`cal_date`) | n/a | n/a |
 
 Evidence, all from the probe:
@@ -69,16 +76,22 @@ row for report period 20250930.
 statements. Ask every statement interface with `period=<quarter end>` and filter
 `ann_date <= as_of` on the returned rows.
 
-**The comparison syntax is not honoured.** `income` with
-`ann_date="<= 20251030"` returned `code=0` and **zero rows** for every as-of
-tried — including 20251231, which should have matched the 20251030
-announcement. Filter client-side; do not push the comparison into the query.
+**A comparison pushed into `ann_date` was not honoured — but only one spelling
+was tried.** The probe sent the literal string `"<= <yyyymmdd>"` **with a
+space** (`"<= 20251001"`, `"<= 20251101"`, `"<= 20251231"`) as the value of
+`ann_date`, and every attempt returned `code=0` with **zero rows** — including
+20251231, which should have matched the 20251030 announcement. The spelling
+without the space was never sent, so it is **not established** that Tushare
+rejects comparison syntax (§4). Filter client-side either way.
 
-### 1.2 Point-in-time: one row per period, and it is already corrected
+### 1.2 Point-in-time: the value Tushare holds is already the corrected one
 
-- Each report period came back as **one** row per query — `income` for
+- For **`income`** each report period came back as **one** row per query —
   20250630 / 20250930 / 20241231, `balancesheet` for 20250930, both when queried
-  by `period=` and through an announcement-date window.
+  by `period=` and through an announcement-date window. **`cashflow` is the
+  exception**: `period=20250930` returned **two identical rows** (§1.3), so
+  "one row per period" is not a property of the statements — dedupe every
+  statement response before counting or rendering.
 - Every `income` row carried **`update_flag = "1"`**: the value Tushare holds is
   the **corrected** one. The originally published figures are not recoverable —
   there is no version history to query and no "as published" snapshot. (The
@@ -129,12 +142,13 @@ Every non-zero `code` the probe saw, with its message verbatim:
 | code | msg | Interfaces that produced it | Meaning |
 |---|---|---|---|
 | `40101` | 请指定正确的接口名 | `announcement`, `anns`, `announcement_d`, `news_sentiment`, `stock_news` | the interface name does not exist for this account |
-| `40203` | 抱歉，您没有接口(news)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。 | `news`, `anns_d`, `cctv_news`, `irm_qa_sh` | the interface exists, the account has no access (the message embeds the interface name) |
+| `40203` | 抱歉，您没有接口(news)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=108。 | `news`, `anns_d`, `cctv_news`, `irm_qa_sh`, `research_report` | the interface exists, the account has no access (the message embeds the interface name) |
 
 **An invalid or unsupported parameter value is not an error.** It returns
 `code=0` with zero rows:
 
-- `income` with `ann_date="<= 20251030"` → `code=0`, 0 rows (§1.1).
+- `income` with `ann_date="<= 20251001"` / `"<= 20251101"` / `"<= 20251231"`
+  (space before the date) → `code=0`, 0 rows (§1.1).
 - The three statements with a report-period window → `code=0`, 0 rows (§1.1a).
 - `daily` for `NVDA` → `code=0`, 0 rows, `msg=''` (§1.5).
 
@@ -151,47 +165,77 @@ Codes the probe did **not** produce — treat them as unverified:
 
 ### 1.5 Interface availability
 
-| Interface | Result | Fields | Rows returned |
-|---|---|---|---|
-| `stock_basic` | OK | 10 | 1 |
-| `trade_cal` | OK | 4 | 6 |
-| `daily` | OK | 11 | 7 |
-| `adj_factor` | OK | 3 | 7 |
-| `daily_basic` | OK | 18 | 1 |
-| `fina_indicator` | OK | 108 | 1 |
-| `income` | OK | 85 | 0 (wrong window) / 1 (by `period=`) |
-| `balancesheet` | OK | 152 | 0 (wrong window) / 1 (by `period=`) |
-| `cashflow` | OK | 97 | 0 (wrong window) / 2 (by `period=`) |
-| `report_rc` | OK | 14 | 5000 |
-| `major_news` | OK | 4 | 800 |
-| `announcement`, `anns`, `announcement_d`, `news_sentiment`, `stock_news` | `40101` | — | interface does not exist |
-| `news`, `anns_d`, `cctv_news`, `irm_qa_sh` | `40203` | — | no permission |
+| Interface | Result | Fields | Rows returned | Row cap |
+|---|---|---|---|---|
+| `stock_basic` | OK | 10 | 1 | not probed |
+| `trade_cal` | OK | 4 | 6 | not probed |
+| `daily` | OK | 11 | 7 | 6000 (doc; not hit) |
+| `adj_factor` | OK | 3 | 7 | not probed |
+| `daily_basic` | OK | 18 | 1 (one day) / 7 (9-day window) / 220 (2025-01-01..2025-11-28) / 5438 (whole market, one day) | 6000 (doc; not hit) |
+| `fina_indicator` | OK | 108 | 1 | 100 (plan; not hit) |
+| `income` | OK | 85 | 0 (wrong window) / 1 (by `period=`) | 100 (plan; not hit) |
+| `balancesheet` | OK | 152 | 0 (wrong window) / 1 (by `period=`) | 100 (plan; not hit) |
+| `cashflow` | OK | 97 | 0 (wrong window) / 2 (by `period=`) | 100 (plan; not hit) |
+| `report_rc` | OK | **21** | 5000 (broad query, capped) / 68 (one month) / 685 (2025-01-01..2025-11-30) / 1569 (2024-01-01..2025-11-30) | **5000 measured**; doc says 单次最大3000条 |
+| `major_news` | OK | 4 | 800 | **800 measured** (hard cap) |
+| `research_report` | `40203` | — | no permission (documented interface, doc_id=415) | 1000 (doc) |
+| `announcement`, `anns`, `announcement_d`, `news_sentiment`, `stock_news` | `40101` | — | interface does not exist | — |
+| `news`, `anns_d`, `cctv_news`, `irm_qa_sh` | `40203` | — | no permission | 1500 (`news`, doc_id=143) / 2000 (`anns_d`, doc_id=176) |
 
-**There is no A-share announcement interface on this account.** The design's
-`get_news` must be served by `report_rc` (broker research reports: filterable by
-`ts_code`, carrying the rating `op_rt`, target price `op_pr` and forecasts
-`tp`/`np`) with `major_news` as the supplement. `major_news` has no `ts_code`,
-so it cannot be filtered to one ticker.
+**No A-share announcement interface was readable on this account — but only the
+ten names in the sweep were tested.** The sweep tried `anns`, `anns_d`,
+`announcement_d`, `major_news`, `cctv_news`, `report_rc`, `irm_qa_sh`,
+`news_sentiment`, `stock_news` and `announcement`; of those, `anns_d` /
+`cctv_news` / `irm_qa_sh` came back `40203` (no permission) and `anns` /
+`announcement_d` / `news_sentiment` / `stock_news` / `announcement` came back
+`40101` (no such interface). **The sweep missed one real interface:
+`research_report`** — the documented broker-research-report library
+(doc_id=415) — which returned `40203` on all three of its query shapes
+(probe3). It is a better-shaped news source than `report_rc`: it carries the
+report **abstract** (`abstr`, 摘要), the `title`, the `url` of the PDF, the
+publisher (`inst_csname`) and the category (`report_type` = 个股研报 / 行业研报).
+It needs a separate permission ("券商研报", 500元/年, 500 calls/min per the
+permission table). The documented A-share announcement interface is `anns_d`
+(doc_id=176: `ann_date`, `ts_code`, `name`, `title`, `url` — 2000 rows per call,
+also behind a separate permission). So on this account `get_news` must be
+served by `report_rc` (broker research reports, filterable by `ts_code`) with
+`major_news` as the supplement; `major_news` has no `ts_code`, so it cannot be
+filtered to one ticker.
 
-`report_rc` returned **exactly 5000 rows for a single ticker** — a suspiciously
-round number that looks like the interface's row cap. The probe cannot tell
-whether more rows exist behind it; treat 5000 as "possibly truncated".
+**Row caps, measured.** `report_rc` returned **exactly 5000 rows** for a
+`ts_code`-only query — a round number that reads as a cap, although the official
+doc says 单次最大3000条 (so this account's ceiling is at least 5000). A windowed
+query is **not** cut off at 5000: 2025-01-01..2025-11-30 returned 685 rows and
+2024-01-01..2025-11-30 returned 1569, both with `report_date` inside the
+requested window — the window is honoured and the rows outside it are simply
+not returned. Always pass a date window, and split it further if a response
+comes back at the cap. `major_news` has a **hard cap of 800 rows**: a 2-day
+window, a 9-day window and an 11-month window all returned exactly 800 rows,
+and in the three windows whose timestamps were printed every returned row fell
+in a single 13-hour stretch on 2025-11-27 (11:01:00–23:58:13) — the cap keeps
+the **newest** rows, so widening the window does not recover older news.
 
 A US ticker behaves cleanly: `daily` for `NVDA` → `code=0, msg='', 0 rows`;
 `stock_basic` for `NVDA` → `code=0, msg=''` (no error, no exception).
 
 ### 1.6 Latency and units
 
-**Latency** (single-threaded, sequential calls):
+**Latency** — what was actually measured: **sequential** calls, one at a time,
+never concurrently:
 
 - 10 consecutive `daily` calls: `[4660, 1610, 1463, 1239, 1301, 1215, 2469, 1554, 1299, 1252]` ms → median **1463 ms**, mean 1806 ms.
 - 30 consecutive `daily` calls: **55.34 s** → **0.5 calls/second**, all `code=0`.
 - Statement calls in the same run: 1244–3377 ms.
 
-A single client therefore sustains roughly 30–50 calls/minute. The design's
-assumption of "500–1000 calls/minute" was not observed — cache and serialize
-calls rather than firing them in parallel. No rate limit was reached at
-0.5 calls/s, so the account's actual ceiling is above that.
+So one sequential client sustains roughly 30–50 calls/minute. **No concurrent
+call was ever issued**, and no rate-limit code was ever seen (the 30-call burst
+and the 10-call latency run both returned `code=0` throughout), so the account's
+ceiling is above 0.5 calls/s but is otherwise unknown — concurrency is
+**untested** (§4). The design's "500–1000 calls/minute" is not something this
+probe observed; the official points table documents per-minute ceilings by tier
+(200/min at 2000 points, 500/min at 5000, and 300/min for 特色数据 such as
+`report_rc` at 10000 points), which is a documented allowance, not a
+measurement.
 
 **Units** — every numeric field, checked against the sampled rows:
 
@@ -200,13 +244,13 @@ calls rather than firing them in parallel. No rate limit was reached at
 | `daily.open/high/low/close/pre_close/change` | 元 | `close - pre_close = change` (1450.5 − 1447.3 = 3.2) |
 | `daily.pct_chg` | % | `change / pre_close × 100` = 0.2211 % |
 | `daily.vol` | **手** (100 shares) | 23211.21 手 = 2,321,121 shares |
-| `daily.amount` | **千元** | 2,321,121 shares × 1450.46 = 3,366,696,622 元 = 3366696.622 千元 |
+| `daily.amount` | **千元** | 2,321,121 shares × 1450.46 ≈ 3,366,693,166 元 ≈ 3366693.166 千元 vs. the returned 3366696.622 千元 — a 3456 元 (0.0001 %) difference, so the unit is 千元 |
 | `daily_basic.close` | 元 | 1444.65 |
 | `daily_basic.turnover_rate`, `turnover_rate_f` | % | |
 | `daily_basic.volume_ratio`, `pe`, `pe_ttm`, `pb`, `ps`, `ps_ttm` | ratio | |
 | `daily_basic.dv_ratio`, `dv_ttm` | % | 3.80 % |
 | `daily_basic.total_share`, `float_share`, `free_share` | **万股** | 125227.0215 万股 = 1,252,270,215 shares |
-| `daily_basic.total_mv`, `circ_mv` | **万元** | `total_share (万股) × close (元) = total_mv (万元)` → 180,909,217 万元 = 1.81 万亿元 |
+| `daily_basic.total_mv`, `circ_mv` | **万元** | `total_share (万股) × close (元) = total_mv (万元)` → 125227.0215 × 1444.65 = 180,909,216.61 万元 = the returned `total_mv` exactly (probe6) = 1.81 万亿元 |
 | `adj_factor.adj_factor` | dimensionless ratio | 8.3056 (cumulative since listing) |
 | `fina_indicator.roe`, `roe_dt`, `roe_waa`, `roa`, `npta`, `roic`, `grossprofit_margin`, `netprofit_margin`, `debt_to_assets`, `assets_to_eqt`, … | % | `grossprofit_margin` 91.29, `debt_to_assets` 12.81 |
 | `fina_indicator.current_ratio`, `quick_ratio`, `cash_ratio`, `ar_turn`, `ca_turn`, `fa_turn`, `assets_turn` | dimensionless ratio | `current_ratio` 6.62 |
@@ -217,20 +261,37 @@ calls rather than firing them in parallel. No rate limit was reached at
 | `fina_indicator.op_income`, `ebit`, `ebitda`, `fcff`, `fcfe`, `netdebt`, `interestdebt`, `tangible_asset`, `working_capital`, `networking_capital`, `invest_capital`, `retained_earnings`, `fixed_assets` | **not established** — amount-shaped names the probe never sampled | check against a live row before rendering |
 | `income` / `balancesheet` / `cashflow` amounts | **元** | `total_revenue` 130,903,889,634.88 = 1309.04 亿元 |
 | `income.basic_eps`, `diluted_eps` | 元 per share | |
-| `income.report_type`, `comp_type`, `end_type` | strings (`"1"` observed) | |
+| `income.report_type`, `comp_type` | strings (`"1"` observed) | |
+| `income.end_type`, `balancesheet.end_type`, `cashflow.end_type` | string — in the field list, but its **value was never sampled** | |
+| `report_rc.op_rt` | **万元** — forecast revenue | 19406300.0 万元 = 1940.63 亿元 |
+| `report_rc.op_pr` | **万元** — forecast operating profit; frequently null | 12777600.0 / null |
+| `report_rc.tp` | **万元** — forecast total profit | 12766600.0 |
+| `report_rc.np` | **万元** — forecast net profit | 9230200.0 |
+| `report_rc.eps` | 元 — forecast EPS | 73.84 |
+| `report_rc.pe`, `ev_ebitda` | ratio | `pe` 18.8, `ev_ebitda` 13.2 |
+| `report_rc.roe`, `rd` | % — 预测净资产收益率 / 预测股息率 | `roe` 32.5, `rd` null |
+| `report_rc.rating` | string — the sell-side rating | "强烈推荐" |
+| `report_rc.max_price`, `min_price` | 元 — forecast high / low target price; frequently null | null in the sampled rows |
 | `trade_cal.is_open` | int (1 on an open day) | |
 
 **Dates are `YYYYMMDD` strings** everywhere they were observed:
 `trade_date`, `cal_date`, `pretrade_date`, `ann_date`, `f_ann_date`,
-`end_date`, `list_date`. The date format of `report_date` and `pub_time` was
-not sampled.
+`end_date`, `list_date`, and `report_date` (e.g. `20251130`). `major_news.pub_time`
+is the exception: it is a **datetime string** `YYYY-MM-DD HH:MM:SS`
+(e.g. `2025-11-27 23:58:13`).
 
 ---
 
 ## 2. Endpoint field map
 
 Field names are transcribed verbatim from the probe response — a wrong field
-name here becomes a wrong number later.
+name here becomes a wrong number later. **The provenance differs per row:** the
+lists for the endpoints in probes 1–2 come from
+`backend/tools/tushare_probe.py` (`docs/tushare-probe/probe1-output.txt`,
+`.../probe2-output.txt`), while the **`report_rc` list comes from probe3 /
+probe4b** (`.../probe3-output.txt`, `.../probe4b-output.txt`) — probe2 saw a
+14-column `report_rc` response, so the 14-field list that probe1/probe2 carried
+was never the whole set (§4).
 
 | api_name | request params (as probed) | field names | sample row | notes |
 |---|---|---|---|---|
@@ -238,15 +299,17 @@ name here becomes a wrong number later.
 | `trade_cal` | `exchange=SSE, start_date=20251120, end_date=20251125` | exchange,cal_date,is_open,pretrade_date | `{"exchange": "SSE", "cal_date": "20251125", "is_open": 1, "pretrade_date": "20251124"}` | One row per **calendar** day (6 rows for a 6-day window), closed days included — read `is_open`. |
 | `daily` | `ts_code=600519.SH, start_date=20251120, end_date=20251128` | ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount | `{"ts_code": "600519.SH", "trade_date": "20251128", "open": 1446.5, "high": 1455.5, "low": 1443.0, "close": 1450.5, "pre_close": 1447.3, "change": 3.2, "pct_chg": 0.2211, "vol": 23211.21, "amount": 3366696.622}` | `vol` 手, `amount` 千元, prices 元. Rows come back **newest first** (the first row was the window's last day). |
 | `adj_factor` | `ts_code=600519.SH, start_date=20251120, end_date=20251128` | ts_code,trade_date,adj_factor | `{"ts_code": "600519.SH", "trade_date": "20251128", "adj_factor": 8.3056}` | One row per trading day, newest first. Cumulative since listing; ratio is dimensionless. |
-| `daily_basic` | `ts_code=600519.SH, trade_date=20251125` | ts_code,trade_date,close,turnover_rate,turnover_rate_f,volume_ratio,pe,pe_ttm,pb,ps,ps_ttm,dv_ratio,dv_ttm,total_share,float_share,free_share,total_mv,circ_mv | `{"ts_code": "600519.SH", "trade_date": "20251125", "close": 1444.65, "turnover_rate": 0.2271, "turnover_rate_f": 0.5224, "volume_ratio": 0.91, "pe": 20.9803, "pe_ttm": 20.0949, "pb": 7.0374, "ps": 10.5857, "ps_ttm": 10.1306, "dv_ratio": 3.8023, "dv_ttm": 3.5748, "total_share": 125227.0215}` | Single day only — no window. The sample is truncated at the first 14 fields by the probe, so `float_share`, `free_share`, `total_mv` and `circ_mv` have **no sampled values**. Shares 万股, market cap 万元. |
+| `daily_basic` | `ts_code=600519.SH, trade_date=20251125`; also `start_date=20251120, end_date=20251128` (7 rows) and `start_date=20250101, end_date=20251128` (220 rows); `trade_date` alone returns the whole market (5438 rows) | ts_code,trade_date,close,turnover_rate,turnover_rate_f,volume_ratio,pe,pe_ttm,pb,ps,ps_ttm,dv_ratio,dv_ttm,total_share,float_share,free_share,total_mv,circ_mv | `{"ts_code": "600519.SH", "trade_date": "20251125", "close": 1444.65, "turnover_rate": 0.2271, "turnover_rate_f": 0.5224, "volume_ratio": 0.91, "pe": 20.9803, "pe_ttm": 20.0949, "pb": 7.0374, "ps": 10.5857, "ps_ttm": 10.1306, "dv_ratio": 3.8023, "dv_ttm": 3.5748, "total_share": 125227.0215, "total_mv": 180909216.61, "circ_mv": 180909216.61}` | A **window works**: `start_date`/`end_date` are accepted alongside `ts_code` (probe6) — 7 rows over 20251120–20251128, 220 over 20250101–20251128, newest row first. The sample row is the `trade_date=20251125` row as printed by probe1 (first 14 columns) and probe6 (`total_mv`/`circ_mv`). Shares 万股, market cap 万元. `float_share` / `free_share` still have **no sampled value**; the doc lists `limit_status` as a non-default column. |
 | `fina_indicator` | `ts_code=600519.SH, start_date=20250930, end_date=20250930` | ts_code,ann_date,end_date,eps,dt_eps,total_revenue_ps,revenue_ps,capital_rese_ps,surplus_rese_ps,undist_profit_ps,extra_item,profit_dedt,gross_margin,current_ratio,quick_ratio,cash_ratio,ar_turn,ca_turn,fa_turn,assets_turn,op_income,ebit,ebitda,fcff,fcfe,current_exint,noncurrent_exint,interestdebt,netdebt,tangible_asset,working_capital,networking_capital,invest_capital,retained_earnings,diluted2_eps,bps,ocfps,retainedps,cfps,ebit_ps,fcff_ps,fcfe_ps,netprofit_margin,grossprofit_margin,cogs_of_sales,expense_of_sales,profit_to_gr,saleexp_to_gr,adminexp_of_gr,finaexp_of_gr,impai_ttm,gc_of_gr,op_of_gr,ebit_of_gr,roe,roe_waa,roe_dt,roa,npta,roic,roe_yearly,roa2_yearly,debt_to_assets,assets_to_eqt,dp_assets_to_eqt,ca_to_assets,nca_to_assets,tbassets_to_totalassets,int_to_talcap,eqt_to_talcapital,currentdebt_to_debt,longdeb_to_debt,ocf_to_shortdebt,debt_to_eqt,eqt_to_debt,eqt_to_interestdebt,tangibleasset_to_debt,tangasset_to_intdebt,tangibleasset_to_netdebt,ocf_to_debt,turn_days,roa_yearly,roa_dp,fixed_assets,profit_to_op,q_saleexp_to_gr,q_gc_to_gr,q_roe,q_dt_roe,q_npta,q_ocf_to_sales,basic_eps_yoy,dt_eps_yoy,cfps_yoy,op_yoy,ebt_yoy,netprofit_yoy,dt_netprofit_yoy,ocf_yoy,roe_yoy,bps_yoy,assets_yoy,eqt_yoy,tr_yoy,or_yoy,q_sales_yoy,q_op_qoq,equity_yoy | `{"ts_code": "600519.SH", "ann_date": "20251030", "end_date": "20250930", "eps": 51.53, "dt_eps": 51.53, "total_revenue_ps": 104.5333, "revenue_ps": 102.5767, "capital_rese_ps": 1.098, "surplus_rese_ps": 38.7327, "undist_profit_ps": 168.3942, "extra_item": -53869719.02, "profit_dedt": 64680616431.2, "gross_margin": 117269735582.09, "current_ratio": 6.6193}` | Window is the **report period**. Has `ann_date` (filter by it). **No `update_flag`** — this endpoint cannot report that a figure was corrected. Ratios are %, per-share lines 元, but `gross_margin` / `profit_dedt` / `extra_item` are amounts in 元 despite their names. |
 | `income` | `ts_code=600519.SH, start_date=20250930, end_date=20250930` | ts_code,ann_date,f_ann_date,end_date,report_type,comp_type,end_type,basic_eps,diluted_eps,total_revenue,revenue,int_income,prem_earned,comm_income,n_commis_income,n_oth_income,n_oth_b_income,prem_income,out_prem,une_prem_reser,reins_income,n_sec_tb_income,n_sec_uw_income,n_asset_mg_income,oth_b_income,fv_value_chg_gain,invest_income,ass_invest_income,forex_gain,total_cogs,oper_cost,int_exp,comm_exp,biz_tax_surchg,sell_exp,admin_exp,fin_exp,assets_impair_loss,prem_refund,compens_payout,reser_insur_liab,div_payt,reins_exp,oper_exp,compens_payout_refu,insur_reser_refu,reins_cost_refund,other_bus_cost,operate_profit,non_oper_income,non_oper_exp,nca_disploss,total_profit,income_tax,n_income,n_income_attr_p,minority_gain,oth_compr_income,t_compr_income,compr_inc_attr_p,compr_inc_attr_m_s,ebit,ebitda,insurance_exp,undist_profit,distable_profit,rd_exp,fin_exp_int_exp,fin_exp_int_inc,transfer_surplus_rese,transfer_housing_imprest,transfer_oth,adj_lossgain,withdra_legal_surplus,withdra_legal_pubfund,withdra_biz_devfund,withdra_rese_fund,withdra_oth_ersu,workers_welfare,distr_profit_shrhder,prfshare_payable_dvd,comshare_payable_dvd,capit_comstock_div,continued_net_profit,update_flag | this window returned **0 rows**; by `period=20250930`: `{"end_date": "20250930", "ann_date": "20251030", "f_ann_date": "20251030", "report_type": "1", "comp_type": "1", "total_revenue": 130903889634.88, "n_income": 66898804746.17, "n_income_attr_p": 64626746712.18, "update_flag": "1"}` | Window is the **announcement date** — that is why the report-period window matched nothing. Amounts 元, year-to-date cumulative. `update_flag` ("1" = corrected) is the last field. |
 | `balancesheet` | `ts_code=600519.SH, start_date=20250930, end_date=20250930` | ts_code,ann_date,f_ann_date,end_date,report_type,comp_type,end_type,total_share,cap_rese,undistr_porfit,surplus_rese,special_rese,money_cap,trad_asset,notes_receiv,accounts_receiv,oth_receiv,prepayment,div_receiv,int_receiv,inventories,amor_exp,nca_within_1y,sett_rsrv,loanto_oth_bank_fi,premium_receiv,reinsur_receiv,reinsur_res_receiv,pur_resale_fa,oth_cur_assets,total_cur_assets,fa_avail_for_sale,htm_invest,lt_eqt_invest,invest_real_estate,time_deposits,oth_assets,lt_rec,fix_assets,cip,const_materials,fixed_assets_disp,produc_bio_assets,oil_and_gas_assets,intan_assets,r_and_d,goodwill,lt_amor_exp,defer_tax_assets,decr_in_disbur,oth_nca,total_nca,cash_reser_cb,depos_in_oth_bfi,prec_metals,deriv_assets,rr_reins_une_prem,rr_reins_outstd_cla,rr_reins_lins_liab,rr_reins_lthins_liab,refund_depos,ph_pledge_loans,refund_cap_depos,indep_acct_assets,client_depos,client_prov,transac_seat_fee,invest_as_receiv,total_assets,lt_borr,st_borr,cb_borr,depos_ib_deposits,loan_oth_bank,trading_fl,notes_payable,acct_payable,adv_receipts,sold_for_repur_fa,comm_payable,payroll_payable,taxes_payable,int_payable,div_payable,oth_payable,acc_exp,deferred_inc,st_bonds_payable,payable_to_reinsurer,rsrv_insur_cont,acting_trading_sec,acting_uw_sec,non_cur_liab_due_1y,oth_cur_liab,total_cur_liab,bond_payable,lt_payable,specific_payables,estimated_liab,defer_tax_liab,defer_inc_non_cur_liab,oth_ncl,total_ncl,depos_oth_bfi,deriv_liab,depos,agency_bus_liab,oth_liab,prem_receiv_adva,depos_received,ph_invest,reser_une_prem,reser_outstd_claims,reser_lins_liab,reser_lthins_liab,indept_acc_liab,pledge_borr,indem_payable,policy_div_payable,total_liab,treasury_share,ordin_risk_reser,forex_differ,invest_loss_unconf,minority_int,total_hldr_eqy_exc_min_int,total_hldr_eqy_inc_min_int,total_liab_hldr_eqy,lt_payroll_payable,oth_comp_income,oth_eqt_tools,oth_eqt_tools_p_shr,lending_funds,acc_receivable,st_fin_payable,payables,hfs_assets,hfs_sales,cost_fin_assets,fair_value_fin_assets,contract_assets,contract_liab,accounts_receiv_bill,accounts_pay,oth_rcv_total,fix_assets_total,cip_total,oth_pay_total,long_pay_total,debt_invest,oth_debt_invest,update_flag | this window returned **0 rows**; by `period=20250930`: `{"end_date": "20250930", "ann_date": "20251030", "total_assets": 304738184929.86, "total_liab": 39033160057.01, "total_hldr_eqy_exc_min_int": 257069964386.23}` | Window is the **announcement date**. Amounts 元. `total_share` here is share capital, not the `daily_basic` share count — its unit was not sampled. `update_flag` is the last field. |
 | `cashflow` | `ts_code=600519.SH, start_date=20250930, end_date=20250930` | ts_code,ann_date,f_ann_date,end_date,comp_type,report_type,end_type,net_profit,finan_exp,c_fr_sale_sg,recp_tax_rends,n_depos_incr_fi,n_incr_loans_cb,n_inc_borr_oth_fi,prem_fr_orig_contr,n_incr_insured_dep,n_reinsur_prem,n_incr_disp_tfa,ifc_cash_incr,n_incr_disp_faas,n_incr_loans_oth_bank,n_cap_incr_repur,c_fr_oth_operate_a,c_inf_fr_operate_a,c_paid_goods_s,c_paid_to_for_empl,c_paid_for_taxes,n_incr_clt_loan_adv,n_incr_dep_cbob,c_pay_claims_orig_inco,pay_handling_chrg,pay_comm_insur_plcy,oth_cash_pay_oper_act,st_cash_out_act,n_cashflow_act,oth_recp_ral_inv_act,c_disp_withdrwl_invest,c_recp_return_invest,n_recp_disp_fiolta,n_recp_disp_sobu,stot_inflows_inv_act,c_pay_acq_const_fiolta,c_paid_invest,n_disp_subs_oth_biz,oth_pay_ral_inv_act,n_incr_pledge_loan,stot_out_inv_act,n_cashflow_inv_act,c_recp_borrow,proc_issue_bonds,oth_cash_recp_ral_fnc_act,stot_cash_in_fnc_act,free_cashflow,c_prepay_amt_borr,c_pay_dist_dpcp_int_exp,incl_dvd_profit_paid_sc_ms,oth_cashpay_ral_fnc_act,stot_cashout_fnc_act,n_cash_flows_fnc_act,eff_fx_flu_cash,n_incr_cash_cash_equ,c_cash_equ_beg_period,c_cash_equ_end_period,c_recp_cap_contrib,incl_cash_rec_saims,uncon_invest_loss,prov_depr_assets,depr_fa_coga_dpba,amort_intang_assets,lt_amort_deferred_exp,decr_deferred_exp,incr_acc_exp,loss_disp_fiolta,loss_scr_fa,loss_fv_chg,invest_loss,decr_def_inc_tax_assets,incr_def_inc_tax_liab,decr_inventories,decr_oper_payable,incr_oper_payable,others,im_net_cashflow_oper_act,conv_debt_into_cap,conv_copbonds_due_within_1y,fa_fnc_leases,im_n_incr_cash_equ,net_dism_capital_add,net_cash_rece_sec,credit_impa_loss,use_right_asset_dep,oth_loss_asset,end_bal_cash,beg_bal_cash,end_bal_cash_equ,beg_bal_cash_equ,update_flag | this window returned **0 rows**; by `period=20250930`: `{"end_date": "20250930", "ann_date": "20251030", "n_cashflow_act": 38196802155.27, "n_cash_flows_fnc_act": -43243803506.28}` | Window is the **announcement date**. The `period=` query returned **2 identical rows** — dedupe. Amounts 元. `update_flag` is the last field. |
 | `announcement` | `ts_code=600519.SH, start_date=20251101, end_date=20251128` | — | — | `code=40101` 请指定正确的接口名 — **the interface does not exist for this account**. |
 | `news` | `start_date=20251120, end_date=20251122` | — | — | `code=40203` — **no permission**. |
-| `report_rc` | `ts_code=600519.SH` | ts_code,name,report_date,report_title,report_type,classify,org_name,author_name,quarter,op_rt,op_pr,tp,np,eps | — | Broker research reports. **5000 rows for one ticker** — likely the interface row cap, so assume truncation. Use it as the `get_news` source. |
-| `major_news` | `start_date=20251101, end_date=20251128` | title,pub_time,src,url | — | 800 rows. No `ts_code` — cannot be filtered to one ticker; it is a market-wide feed. |
+| `report_rc` | `ts_code=600519.SH` (5000 rows, capped); `ts_code=600519.SH, start_date=20251101, end_date=20251130` (68 rows) | ts_code,name,report_date,report_title,report_type,classify,org_name,author_name,quarter,op_rt,op_pr,tp,np,eps,pe,rd,roe,ev_ebitda,rating,max_price,min_price | `{"ts_code": "600519.SH", "name": "贵州茅台", "report_date": "20251130", "report_title": "贵州茅台：新起点，目标理性进取", "report_type": "点评", "classify": "一般报告", "org_name": "招商证券", "author_name": "陈书慧,刘成", "quarter": "2027Q4", "op_rt": 19682800.0, "op_pr": null, "tp": 13371400.0, "np": 9637300.0, "eps": 76.96, "pe": 18.8, "rd": null, "roe": 32.5, "ev_ebitda": 13.2, "rating": "强烈推荐", "max_price": null, "min_price": null}` | Broker research reports carrying sell-side profit forecasts. **21 fields** — this list came from probe3/probe4, **not** probe1/probe2 (§2 intro, §4). `op_rt`/`op_pr`/`tp`/`np` are 万元 forecasts, `eps` 元, `rating` is the sell-side rating, `max_price`/`min_price` the target prices (frequently null). **One row per forecast quarter** — 68 rows in a month is far fewer than 68 reports. 5000-row cap → always pass a date window. |
+| `major_news` | `start_date=20251101, end_date=20251128` | title,pub_time,src,url | `{"title": "零跑董事长回应一汽入股：正在探讨，不放弃主导权", "pub_time": "2025-11-27 23:58:13", "src": "凤凰财经", "url": "https://finance.ifeng.com/c/8oe06Sjm0Sk"}` | **Hard cap of 800 rows** — a 2-day, a 9-day and an 11-month window all returned exactly 800 rows, and the rows that were timestamp-checked were all dated 2025-11-27 (the newest slice). No `ts_code` — cannot be filtered to one ticker; it is a market-wide feed. `pub_time` is a datetime string. |
+| `research_report` | `ts_code=600519.SH` (+ date window, + whole market) | — | — | The documented broker-research-report library (doc_id=415) — **it exists**, but returns `40203` (no permission) on every query shape (probe3). It would give the report **abstract** (`abstr`), `title`, `url`, `inst_csname`, `report_type` (个股研报/行业研报); 1000 rows per call. |
+| `anns_d` | `ts_code=600519.SH` | — | — | The documented A-share announcement interface (doc_id=176): `ann_date`, `ts_code`, `name`, `title`, `url`; 2000 rows per call; **no permission** on this account (`40203`). |
 
 ---
 
@@ -283,9 +346,13 @@ series to an as-of basis, multiply by `factor / factor_at_as_of`.
 
 ### `daily_basic`
 
-A single day's snapshot: `ts_code`, `trade_date` and 16 metrics. It has no
-window parameter — ask for one `trade_date`. Valuation multiples (`pe`,
-`pe_ttm`, `pb`, `ps`, `ps_ttm`), turnover (`turnover_rate`,
+`ts_code`, `trade_date` and 16 metrics. **It does take a window**: the probe
+measured `start_date=20251120, end_date=20251128` → 7 rows and
+`start_date=20250101, end_date=20251128` → 220 rows for 600519.SH (newest
+first), and `trade_date` alone returns the whole market for that day (5438
+rows). The doc (doc_id=32) lists `ts_code` / `trade_date` / `start_date` /
+`end_date` as the inputs and caps a call at 6000 rows. Valuation multiples
+(`pe`, `pe_ttm`, `pb`, `ps`, `ps_ttm`), turnover (`turnover_rate`,
 `turnover_rate_f`), volume ratio (`volume_ratio`), dividend yield (`dv_ratio`,
 `dv_ttm`), share counts (`total_share`, `float_share`, `free_share` — 万股) and
 market caps (`total_mv`, `circ_mv` — 万元).
@@ -323,9 +390,35 @@ Measured `balancesheet` values for 20250930 (元): `total_assets`
 
 The only two news-ish interfaces this account can read. `report_rc` is
 filterable by `ts_code` and carries `report_date`, `report_title`, `org_name`
-(broker), `op_rt` (rating), `op_pr` (target price), `tp`/`np` (profit
-forecasts) and `eps`. `major_news` carries `title`, `pub_time`, `src` and `url`
-but no ticker, so it is a market-wide feed.
+(broker), `author_name`, `classify`, `report_type` and the forecast block:
+`op_rt` (forecast **revenue**, 万元), `op_pr` (forecast **operating profit**,
+万元), `tp` (forecast total profit, 万元), `np` (forecast net profit, 万元),
+`eps` (forecast EPS, 元), `pe`, `rd`, `roe`, `ev_ebitda`, `rating` (the
+sell-side rating string, e.g. "强烈推荐") and `max_price` / `min_price`
+(forecast high / low target price, 元). **`op_pr`, `max_price` and `min_price`
+are frequently null** — the sampled rows had `op_pr: null` and both target
+prices null. The official doc (doc_id=292) is the authority for those names and
+units; the probe output confirms them (`op_rt` = 19406300.0 for 2028Q4 =
+1940.63 亿元 of forecast revenue — an amount, not a rating). The doc also lists
+`imp_dg` (机构关注度) and `create_time` as non-default columns.
+
+**One row per forecast quarter.** A single broker report occupies several rows,
+one per forecast quarter — the sampled 招商证券 report of 2025-11-30 appears
+both as `2027Q4` and `2026Q4`, and the official doc's own sample shows one
+report repeated across 2022Q4 / 2023Q4 / 2024Q4. So the 68 rows of a November
+window are **not** 68 reports: group by (`report_date`, `org_name`,
+`report_title`) and keep one row per `quarter`. The number of quarters per
+report varies (2 in the probe's samples, 3 in the doc's sample), so do not
+assume a fixed count.
+
+`report_rc` needs a date window: a `ts_code`-only query hits the 5000-row cap.
+Requesting `fields` explicitly returns exactly the columns asked for, in the
+order asked (probe4b asked for 17 and got 17), which is the safest way to pin
+the column set — the default set already changed during the probe day (14 → 21
+columns, §4).
+
+`major_news` carries `title`, `pub_time`, `src` and `url` but no ticker, so it
+is a market-wide feed, and it stops at **800 rows** — the newest ones.
 
 ---
 
@@ -333,12 +426,29 @@ but no ticker, so it is a market-wide feed.
 
 - **Row limits.** The plan's limits (6000 rows for `daily`, 100 for the
   statements) come from Tushare's documentation, not from this probe — no
-  query came close. `report_rc` returning exactly 5000 rows suggests a cap
-  there, but the probe cannot confirm it.
+  query came close. The two ceilings that *were* hit are `report_rc` (5000
+  rows; the doc says 3000) and `major_news` (800 rows). For `major_news` it is
+  still unknown whether a window lying entirely before the newest rows returns
+  rows outside it.
+- **`report_rc`'s default column set is not stable.** The same
+  `ts_code`-only query returned **14** columns in the probe2 run, at least
+  **16** in the probe3 run and **21** in the probe7 run — all on 2026-12-01 —
+  and the capped (5000-row) and the uncapped (68-row) responses now carry the
+  *same* 21 columns, so the column count is **not** a function of the row cap.
+  Treat the column set as unstable: request the fields you need explicitly,
+  read the response's `fields` list, and treat an absent column as
+  unavailable rather than as an error.
 - **Untriggered error codes.** `40003`, `-2001`, `40002` and `40202` never
   appeared (§1.4).
-- **Unsampled fields.** `daily_basic.float_share/free_share/total_mv/circ_mv`,
-  `balancesheet.total_share`, the `report_date` and `pub_time` formats, and the
-  `update_flag` value on `balancesheet` and `cashflow`.
+- **Concurrency.** No two calls were ever in flight at once, so the account's
+  real ceiling, and whether the API tolerates parallel calls, are unknown
+  (§1.6).
+- **Comparison syntax in `ann_date`.** Only the spelling `"<= <yyyymmdd>"`
+  (with a space) was tried; the spacing-free spelling was never sent (§1.1).
+- **Unsampled fields.** `daily_basic.float_share/free_share`,
+  `balancesheet.total_share`, `end_type` on any statement, the `update_flag`
+  value on `balancesheet` and `cashflow`, and `report_rc.imp_dg` /
+  `report_rc.create_time` / `daily_basic.limit_status` (documented as
+  non-default columns — not returned unless requested explicitly).
 - **Whether `daily`/`adj_factor` really are newest-first for every window.** The
   single sampled window supports it; the vendor should sort explicitly anyway.
