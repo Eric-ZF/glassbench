@@ -18,6 +18,10 @@ data/desk.db
 data/desk.db-wal
 data/desk.db-shm
 data/runs/*/events.jsonl
+# The tool outputs are the vendors' raw answers — prices, statements, headlines. They are the actual
+# data, not a derived record, so they stay out of the repository the way data/desk.db does.
+data/runs/*/tool_outputs/
+node_modules/
 .playwright-mcp/
 *.log
 

@@ -21,6 +21,10 @@ CANDIDATES = [
     ("cn_cpi_monthly", {"start_m": "201901", "end_m": "202511"}),
     ("cn_ppi", {"start_m": "201901", "end_m": "202511"}),
     ("cn_m", {"start_m": "201901", "end_m": "202511"}),
+    ("cn_m2", {"start_m": "201901", "end_m": "202511"}),
+    ("cn_industrial_production", {"start_m": "201901", "end_m": "202511"}),
+    ("cn_unemployment", {"start_m": "201901", "end_m": "202511"}),
+    ("cn_retail_sales", {"start_m": "201901", "end_m": "202511"}),
     ("shibor", {"start_date": "20251101", "end_date": "20251128"}),
     ("yc_cb", {"ts_code": "1001.CB", "curve_type": "0", "start_date": "20251101", "end_date": "20251128"}),
 ]

@@ -1,0 +1,52 @@
+=== 中国宏观接口探针 (2026-12-02) ===
+命令：把 token 放进环境变量 TUSHARE_TOKEN，再跑 python3 -I backend/tools/tushare_probe_macro.py
+说明：只打印字段名和样例行，不打印 token。
+
+  cn_gdp           28 行, 字段 (9): quarter,gdp,gdp_yoy,pi,pi_yoy,si,si_yoy,ti,ti_yoy
+      {"quarter": "2025Q4", "gdp": 1401879.2, "gdp_yoy": 5.0, "pi": 93346.8, "pi_yoy": 3.9, "si": 499653.0, "si_yoy": 4.5, "ti": 808879.3, "ti_yoy": 5.4}
+      {"quarter": "2025Q3", "gdp": 1013967.9, "gdp_yoy": 5.2, "pi": 58187.1, "pi_yoy": 3.8, "si": 362849.7, "si_yoy": 4.9, "ti": 592931.1, "ti_yoy": 5.4}
+
+  cn_cpi           83 行, 字段 (13): month,nt_val,nt_yoy,nt_mom,nt_accu,town_val,town_yoy,town_mom,town_accu,cnt_val,cnt_yoy,cnt_mom,cnt_accu
+      {"month": "202511", "nt_val": 100.7, "nt_yoy": 0.7, "nt_mom": -0.1, "nt_accu": 0.0, "town_val": 100.7, "town_yoy": 0.7, "town_mom": -0.1, "town_accu": 100.0, "cnt_val": 100.4, "cnt_yoy": 0.4, "cnt_mom": 0.0, "cnt_accu": 99.7}
+      {"month": "202510", "nt_val": 100.2, "nt_yoy": 0.2, "nt_mom": 0.2, "nt_accu": -0.1, "town_val": 100.3, "town_yoy": 0.3, "town_mom": 0.2, "town_accu": 100.0, "cnt_val": 99.8, "cnt_yoy": -0.2, "cnt_mom": 0.1, "cnt_accu": 99.7}
+
+  cn_cpi_monthly   不可用: code=40101 请指定正确的接口名
+
+  cn_ppi           83 行, 字段 (31): month,ppi_yoy,ppi_mp_yoy,ppi_mp_qm_yoy,ppi_mp_rm_yoy,ppi_mp_p_yoy,ppi_cg_yoy,ppi_cg_f_yoy,ppi_cg_c_yoy,ppi_cg_adu_yoy,ppi_cg_dcg_yoy,ppi_mom,ppi_mp_mom,ppi_mp_qm_mom,ppi_mp_rm_mom,ppi_mp_p_mom,ppi_cg_mom,ppi_cg_f_mom,ppi_cg_c_mom,ppi_cg_adu_mom,ppi_cg_dcg_mom,ppi_accu,ppi_mp_accu,ppi_mp_qm_accu,ppi_mp_rm_accu,ppi_mp_p_accu,ppi_cg_accu,ppi_cg_f_accu,ppi_cg_c_accu,ppi_cg_adu_accu,ppi_cg_dcg_accu
+      {"month": "202511", "ppi_yoy": -2.2, "ppi_mp_yoy": -2.4, "ppi_mp_qm_yoy": -6.1, "ppi_mp_rm_yoy": -2.9, "ppi_mp_p_yoy": -1.9, "ppi_cg_yoy": -1.5, "ppi_cg_f_yoy": -1.5, "ppi_cg_c_yoy": -0.3, "ppi_cg_adu_yoy": 1.1, "ppi_cg_dcg_yoy": -3.6, "ppi_mom": 0.1, "ppi_mp_
+      {"month": "202510", "ppi_yoy": -2.1, "ppi_mp_yoy": -2.4, "ppi_mp_qm_yoy": -7.8, "ppi_mp_rm_yoy": -2.5, "ppi_mp_p_yoy": -1.9, "ppi_cg_yoy": -1.4, "ppi_cg_f_yoy": -1.6, "ppi_cg_c_yoy": -0.3, "ppi_cg_adu_yoy": 1.0, "ppi_cg_dcg_yoy": -3.2, "ppi_mom": 0.1, "ppi_mp_
+
+  cn_m             83 行, 字段 (10): month,m0,m0_yoy,m0_mom,m1,m1_yoy,m1_mom,m2,m2_yoy,m2_mom
+      {"month": "202511", "m0": 137369.38, "m0_yoy": 10.6, "m0_mom": 1.4, "m1": 1128866.64, "m1_yoy": 4.9, "m1_mom": 0.8, "m2": 3369890.52, "m2_yoy": 8.0, "m2_mom": 0.55}
+      {"month": "202510", "m0": 135478.14, "m0_yoy": 10.6, "m0_mom": -0.25, "m1": 1119962.73, "m1_yoy": 6.2, "m1_mom": -1.02, "m2": 3351312.31, "m2_yoy": 8.2, "m2_mom": -0.07}
+
+  cn_m2            不可用: code=40101 请指定正确的接口名
+
+  cn_industrial_production 不可用: code=40101 请指定正确的接口名
+
+  cn_unemployment  不可用: code=40101 请指定正确的接口名
+
+  cn_retail_sales  不可用: code=40101 请指定正确的接口名
+
+  shibor           20 行, 字段 (9): date,on,1w,2w,1m,3m,6m,9m,1y
+      {"date": "20251128", "on": 1.301, "1w": 1.437, "2w": 1.529, "1m": 1.52, "3m": 1.58, "6m": 1.62, "9m": 1.64, "1y": 1.65}
+      {"date": "20251127", "on": 1.314, "1w": 1.425, "2w": 1.508, "1m": 1.52, "3m": 1.58, "6m": 1.62, "9m": 1.64, "1y": 1.65}
+
+  yc_cb            不可用: code=40203 抱歉，您没有接口(yc_cb)访问权限，权限的具体详情访问：https://tushare.pro/document/1?doc_id=10
+
+=== 读出来的结论 ===
+
+1. **有中国口径的**：`cn_gdp`（季度，gdp/三次产业，当期价 + 同比）、`cn_cpi`（全国 nt / 城市 town / 农村 cnt，
+   当月值 nt_val（上年同月=100）/ 同比 nt_yoy / 环比 nt_mom / 累计 nt_accu）、`cn_ppi`（31 个分项的同比/环比/累计）、
+   `cn_m`（M0/M1/M2 的余额与同比、环比）、`shibor`（隔夜 on / 1周 / 2周 / 1月 / 3月 / 6月 / 9月 / 1年）。
+2. **没有中国口径的**：`cn_unemployment`、`cn_industrial_production`、`cn_retail_sales`、`cn_m2`
+   （40101 接口名不对——**M2 就在 `cn_m` 的 m2 字段里**）、`cn_cpi_monthly`。
+   `yc_cb` 是 **40203 无权限**：中债收益率曲线是**单独开通的权限接口，积分买不到**。
+3. **每一个接口都不带公布日**：字段只有 period（month / quarter / date）+ 数值，
+   没有"这条数据是哪天公布的"。FRED 那边靠 realtime_start/realtime_end 钉版本，
+   Tushare 没有这个机制——**发布滞后规则必须由桌面接上**，
+   否则一个 as-of 在月初的 run 会看到还没公布的当月 CPI。
+4. **period 的写法**：月度是 `202511`（YYYYMM），季度是 `2025Q4`，日度是 `20251128`（YYYYMMDD）。
+   前两种存储层的 `_parse_date` 不认，要在 vendor 层归一成一个 `YYYYMMDD` 的 `date` 字段。
+5. **单位**：`cn_gdp` 的 gdp/pi/si/ti 与 `cn_m` 的 m0/m1/m2 是**亿元**；`cn_cpi` 的 nt_val 等是**指数**
+   （上年同月=100），nt_yoy/nt_mom/nt_accu 是**百分比**；`cn_ppi` 全是**百分比**；`shibor` 是**百分比**。

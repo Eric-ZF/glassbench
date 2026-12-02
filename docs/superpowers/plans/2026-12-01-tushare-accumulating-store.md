@@ -178,7 +178,8 @@ git commit -m "Tushare store: accumulate a ticker's data in one place, keyed by 
 - 现有 `call()` / `call_capped()` 的**行为**（错误映射、限流、`fields` 透传、缺列报错、拆窗）**必须不变**
 
 **要求：**
-- `state/tushare_data_cache/` 里的旧文件删掉
+- 客户端不再读 `state/tushare_data_cache/`（缓存机器下线）。**旧目录这一轮不删**——
+  它是可再生的死状态，删运行期状态要用户点名授权，最后由控制者处理
 - 限流与错误映射一字不改（Task 3 的评审逐条验证过）
 - `call_stored` 的缺口计算委托给 store 的 `gap()`，**客户端不知道去重键是什么**（那是数据集的知识，在 `SPECS` 里）
 - **股票中文名**：取一次 `stock_basic`（`fields="ts_code,name"`，实测可用），
