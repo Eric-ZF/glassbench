@@ -1679,6 +1679,14 @@ class _FakeStatements:
             rows = [row for row in rows if row.get("end_date") == period]
         return [dict(row) for row in rows]
 
+    def call_stored(self, api_name, params, spec, ts_code="", fields=""):
+        """The rows, as the client answers them from the store.
+
+        The fake stands in for the whole client, so the store is not here: the
+        rows it was given are the rows the window holds.
+        """
+        return self.call(api_name, params, fields), None
+
 
 def _report_row(end_date, ann_date, **values):
     """One statement or indicator row, shaped like Tushare's: amounts in yuan."""
@@ -1841,20 +1849,20 @@ class TushareStatements(unittest.TestCase):
         self.assertIn("2024-03-31 (as of period end)", balance)
         self.assertNotIn("(3 months)", balance)
 
-    def test_the_header_does_not_claim_every_statement_is_the_corrected_version(self):
-        """The correction flag was sampled on the income statement alone.
+    def test_the_header_says_the_version_is_the_one_announced_by_the_as_of_date(self):
+        """The figures are the version that had been announced by then.
 
-        So the header says the values are the ones Tushare holds, which may have
-        been corrected since they were first published: it does not claim that
-        the corrected version of every statement is what is served.
+        A report restated afterwards is a different version: the corrected one
+        carries information the analyst did not have on the run date, so the
+        header says which version is served.
         """
         fake = _FakeStatements(income=[
             _report_row("20240331", "20240430", revenue=51_943_450_583.77),
         ])
         text = self._income(fake)
-        self.assertIn("may have been corrected since they were first published", text)
-        self.assertNotIn("Tushare serves each report's", text)
-        self.assertNotIn("corrected version", text)
+        self.assertIn("version of each report that had been announced by then", text)
+        self.assertIn("with no version announced by then has no row here", text)
+        self.assertNotIn("may have been corrected since they were first published", text)
 
     def test_each_row_states_the_span_its_figures_cover(self):
         """The span of a row is never left to be inferred, as in the US path.
@@ -1946,8 +1954,8 @@ class TushareStatements(unittest.TestCase):
             "ts_code,ann_date,end_date,n_cashflow_act,n_cashflow_inv_act,n_cash_flows_fnc_act,c_fr_sale_sg",
         )
 
-    def test_an_unknown_symbol_costs_at_most_three_calls(self):
-        """The search stops after three empty answers instead of asking for every period.
+    def test_an_unknown_symbol_costs_one_call(self):
+        """The whole window is asked for at once, not one call per period.
 
         A call takes about 1.5 seconds, so walking all the candidate periods
         would cost an unknown symbol about twenty seconds per statement.
@@ -1956,9 +1964,7 @@ class TushareStatements(unittest.TestCase):
         with self.assertRaises(NoMarketDataError):
             self._income(fake, symbol="999999.SH")
         asked = [name for name, _, _ in fake.calls]
-        self.assertTrue(asked, "the symbol was asked about at all")
-        for name in set(asked):
-            self.assertLessEqual(asked.count(name), 3, f"{name} was asked too often")
+        self.assertEqual(asked, ["income"], "the window was asked for once")
 
     def test_the_request_carries_the_tushare_spelling_of_the_symbol(self):
         fake = _FakeStatements(income=[
@@ -1968,15 +1974,15 @@ class TushareStatements(unittest.TestCase):
         for _, params, _ in fake.calls:
             self.assertEqual(params["ts_code"], "600519.SH")
 
-    def test_the_annual_frequency_asks_only_for_the_year_ends(self):
+    def test_the_annual_frequency_keeps_the_year_ends_only(self):
         """The engine asks for a frequency; the annual one must not answer with quarters."""
         fake = _FakeStatements(income=[
             _report_row("20231231", "20240403", revenue=174_144_069_958.25),
+            _report_row("20230930", "20241030", revenue=91_093_762_553.97),
         ])
-        text = self._income(fake, freq="annual")
-        for _, params, _ in fake.calls:
-            self.assertTrue(params["period"].endswith("1231"), params)
+        text = self._income(fake, freq="annual", as_of="2024-12-31")
         self.assertIn("2023-12-31", text)
+        self.assertNotIn("2023-09-30", text, "a quarter is not a year end")
 
     def test_the_balance_sheet_and_the_cash_flow_use_their_own_interfaces(self):
         """Each statement reads the interface that carries its line items."""
@@ -2149,6 +2155,199 @@ class TushareFundamentals(unittest.TestCase):
             "ts_code,ann_date,end_date,roe,roe_dt,grossprofit_margin,netprofit_margin,"
             "debt_to_assets,current_ratio,quick_ratio,eps,bps,ocfps",
         )
+
+
+class TushareStatementsStore(unittest.TestCase):
+    """The statement vendor serves the version of each report the as-of date knew.
+
+    A report restated after the as-of date is a different version, and the
+    store keeps it beside the original: a run dated before the restatement
+    reads the figures that were knowable then.
+    """
+
+    CODE = "600519.SH"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = tushare_store.TushareStore(root=self.root)
+        patcher = mock.patch.object(tushare_client, "_store", return_value=self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _client(self, answers):
+        """A client whose transport answers each interface with the rows it was given."""
+        calls = []
+
+        def post(api_name, params, fields=""):
+            calls.append((api_name, dict(params), fields))
+            rows = answers.get(api_name, [])
+            asked = [name for name in fields.split(",") if name]
+            return _payload(asked, [[row.get(name) for name in asked] for row in rows])
+
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        return client, calls
+
+    def _income(self, client, as_of="2025-12-01", freq="quarterly"):
+        """The rendered income statement, with the real client standing in for the network."""
+        with mock.patch.object(tushare_statements, "_client", return_value=client):
+            return tushare_statements.get_tushare_income_statement(self.CODE, freq, as_of)
+
+    def _fundamentals(self, client, as_of="2025-12-01"):
+        """The rendered fundamentals, with the real client standing in for the network."""
+        with mock.patch.object(tushare_statements, "_client", return_value=client):
+            return tushare_statements.get_tushare_fundamentals(self.CODE, as_of)
+
+    def test_the_version_the_as_of_date_knew_is_the_one_that_is_served(self):
+        """A report restated after the as-of date is a different version.
+
+        The store keeps both: the one that had been announced by the as-of
+        date is the one the analyst could have read then, and the restated
+        one belongs to a later run.
+        """
+        original = _report_row("20240930", "20251030", revenue=123_456_789.0)
+        restated = _report_row("20240930", "20251126", revenue=987_654_321.0)
+        client, calls = self._client({"income": [restated]})
+
+        # The version that had been announced by 2025-11-01 is in the store.
+        self.store.merge(self.CODE, "income", [original])
+
+        early = self._income(client, as_of="2025-11-01")
+        late = self._income(client, as_of="2025-12-01")
+
+        self.assertIn("2025-10-30", early, "the version announced by then is served")
+        self.assertIn("123", early)
+        self.assertNotIn("2025-11-26", early, "the restated version is not knowable then")
+        self.assertNotIn("988", early)
+        self.assertIn("2025-11-26", late, "and it is served once it was announced")
+        self.assertIn("988", late)
+        self.assertNotIn("2025-10-30", late)
+
+    def test_a_period_with_no_version_announced_by_then_is_not_in_the_table(self):
+        """The corrected version is not a fallback.
+
+        Its figures carry information the analyst did not have on the run
+        date, so a report period with no version announced by then has no
+        row at all.
+        """
+        rows = [
+            _report_row("20240930", "20251126", revenue=987_654_321.0),
+            _report_row("20240630", "20240815", revenue=555_000_000.0),
+        ]
+        client, calls = self._client({"income": rows})
+
+        text = self._income(client, as_of="2025-11-01")
+
+        self.assertIn("2024-06-30", text, "the period that was announced is served")
+        self.assertIn("555", text)
+        self.assertNotIn("2024-09-30", text,
+                         "the period with no version announced by then has no row")
+        self.assertNotIn("988", text, "and none of its figures")
+
+    def test_the_versions_of_a_report_sit_side_by_side_in_the_store(self):
+        """The store keeps every version of a report: the key is (period, announcement)."""
+        original = _report_row("20240930", "20251030", revenue=123_456_789.0)
+        restated = _report_row("20240930", "20251126", revenue=987_654_321.0)
+        client, calls = self._client({"income": [restated]})
+
+        self.store.merge(self.CODE, "income", [original])
+        self._income(client, as_of="2025-12-01")
+
+        stored = self.store.read(self.CODE, "income")
+        self.assertEqual([(row["end_date"], row["ann_date"]) for row in stored],
+                         [("20240930", "20251030"), ("20240930", "20251126")],
+                         "both versions are in the store")
+        self.assertEqual([row["revenue"] for row in stored],
+                         [123456789.0, 987654321.0], "and each keeps its own figures")
+
+    def test_a_version_announced_after_the_as_of_date_is_not_served_on_the_indicator_path(self):
+        """The indicator window is the report period, so the store cannot filter the version.
+
+        The announcement date is checked on the rows themselves: a version
+        announced after the as-of date is not knowable then, whatever period
+        it belongs to.
+        """
+        rows = [
+            _report_row("20240930", "20251126", roe=11.111),
+            _report_row("20240630", "20240815", roe=22.222),
+        ]
+        client, calls = self._client({"fina_indicator": rows})
+
+        text = self._fundamentals(client, as_of="2025-11-01")
+
+        self.assertNotIn("2024-09-30", text, "the version announced later is not knowable then")
+        self.assertIn("2024-06-30", text)
+        self.assertIn("22.22%", text)
+
+    def test_the_newest_report_period_wins_over_the_latest_announcement(self):
+        """An old period restated after a newer one was announced is still the older period.
+
+        The figures belong to their period: a restatement of an old period is
+        not a newer report, however late it was announced.
+        """
+        rows = [
+            _report_row("20240630", "20240815", roe=22.222),
+            _report_row("20240331", "20241030", roe=11.111),
+        ]
+        client, calls = self._client({"fina_indicator": rows})
+
+        text = self._fundamentals(client, as_of="2024-12-31")
+
+        self.assertIn("2024-06-30", text, "the newest period is the report")
+        self.assertNotIn("2024-03-31", text)
+        self.assertIn("22.22%", text)
+
+    def test_the_annual_frequency_keeps_the_year_ends_only(self):
+        """The engine asks for a frequency; the annual one must not answer with quarters."""
+        rows = [
+            _report_row("20231231", "20240403", revenue=174_144_069_958.25),
+            _report_row("20230930", "20241030", revenue=91_093_762_553.97),
+        ]
+        client, calls = self._client({"income": rows})
+
+        text = self._income(client, as_of="2024-12-31", freq="annual")
+
+        self.assertIn("2023-12-31", text)
+        self.assertNotIn("2023-09-30", text, "a quarter is not a year end")
+
+    def test_the_indicator_window_is_the_report_period(self):
+        """``fina_indicator``'s dates bound the report period, not the announcement date.
+
+        The statements' dates bound the announcement date instead, so the two
+        datasets are dated by different fields.
+        """
+        self.assertEqual(tushare_store.SPECS["fina_indicator"].date_field, "end_date")
+        self.assertEqual(tushare_store.SPECS["income"].date_field, "ann_date")
+
+        client, calls = self._client({
+            "fina_indicator": [_report_row("20240331", "20240430", roe=22.222)],
+        })
+
+        self._fundamentals(client, as_of="2024-06-10")
+
+        asked = [params for name, params, _ in calls if name == "fina_indicator"]
+        self.assertEqual(len(asked), 1, "the window was asked for once")
+        self.assertEqual(asked[0]["end_date"], "20240610")
+        span = (date(2024, 6, 10)
+                - datetime.strptime(asked[0]["start_date"], "%Y%m%d").date()).days
+        self.assertGreater(span, 360 * 5, "the window reaches back about six years")
+
+    def test_the_market_snapshot_is_the_last_trading_day_on_or_before_the_as_of(self):
+        """The store holds rows from after the as-of date; the snapshot is not one of them."""
+        self.store.merge(self.CODE, "daily_basic", [_daily_basic_row("20240611", pe_ttm=99.1234)])
+        client, calls = self._client({
+            "daily_basic": [_daily_basic_row("20240610", pe_ttm=20.0949)],
+        })
+
+        text = self._fundamentals(client, as_of="2024-06-10")
+
+        self.assertIn("20.09", text)
+        self.assertNotIn("99.12", text)
+        stored = [row["trade_date"] for row in self.store.read(self.CODE, "daily_basic")]
+        self.assertIn("20240610", stored, "the snapshot's row is in the store")
+        self.assertIn("20240611", stored, "and the row after the as-of date is still there")
 
 
 class _FakeNews:

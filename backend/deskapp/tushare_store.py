@@ -136,7 +136,11 @@ SPECS: dict[str, DatasetSpec] = {
     "income": DatasetSpec("income", ("end_date", "ann_date"), "ann_date", "always"),
     "balancesheet": DatasetSpec("balancesheet", ("end_date", "ann_date"), "ann_date", "always"),
     "cashflow": DatasetSpec("cashflow", ("end_date", "ann_date"), "ann_date", "always"),
-    "fina_indicator": DatasetSpec("fina_indicator", ("end_date", "ann_date"), "ann_date", "always"),
+    # The window of fina_indicator bounds the report period, not the announcement
+    # date (measured; see docs/tushare-field-map.md), so its coverage is dated
+    # by the period. The key still carries the announcement date: that is what
+    # tells two versions of one report apart.
+    "fina_indicator": DatasetSpec("fina_indicator", ("end_date", "ann_date"), "end_date", "always"),
     "report_rc": DatasetSpec(
         "report_rc",
         ("report_date", "org_name", "report_title", "quarter"),

@@ -8,13 +8,12 @@ Two rules carry the point-in-time correctness of this vendor:
   Every report row is therefore filtered on ``ann_date <= as_of_date``, and every
   figure printed carries the date it was announced, so a reader can judge the
   vintage of each number instead of trusting the period it belongs to.
-* **The figures are the values Tushare holds now, and the first published
-  values are not exposed.** Every ``income`` row the probe sampled carried
-  ``update_flag="1"`` -- the corrected version -- but the probe sampled that
-  flag on ``income`` only, and one row per report period is not a property of
-  the statements: ``cashflow`` answered one period with two identical rows. So
-  the rows are deduplicated before rendering, and a run dated in the past reads
-  the values Tushare holds under the original announcement date.
+* **The figures are the version that had been announced by the as-of date.** A
+  report restated after that date is a different version, and the store keeps
+  it beside the original: a run dated before the restatement reads the figures
+  that were knowable then, and a run dated after it reads the restated ones.
+  A report period with no version announced by the as-of date has no row at
+  all -- the corrected figures carry information the analyst did not have.
 
 One interface difference matters to a reader who compares the two markets: a US
 10-Q covers three months, while Tushare's income statement and cash-flow
@@ -27,10 +26,9 @@ US quarter.
 The date parameters are not the same on every interface, which was measured
 rather than recalled (see ``docs/tushare-field-map.md``): on the three
 statements ``start_date``/``end_date`` bound the **announcement** date, while on
-``fina_indicator`` they bound the **report period**. Every interface here is
-asked for the report period by name (``period``) and the announcement date is
-checked on the rows that come back, which is the shape the field map records
-as the working one.
+``fina_indicator`` they bound the **report period**. Each interface is asked
+for one window of six years rather than one period at a time, and the
+announcement date is checked on the rows that come back.
 """
 
 from __future__ import annotations
@@ -40,22 +38,17 @@ from datetime import date, datetime, timedelta
 from tradingagents.dataflows.errors import NoMarketDataError, VendorUnavailableError
 
 from .tushare_client import TushareClient, clamp_as_of
+from .tushare_store import SPECS
 from .tushare_symbols import tushare_symbol
 
 # The report periods the table shows. The Yahoo path shows about five quarters,
 # so five report periods keeps the two providers comparable.
 REPORT_PERIODS = 5
 
-# How many years back the search for report periods reaches. A-share reports
-# are dated to the calendar quarter, so the periods are the quarter ends up to
-# the as-of date.
+# How many years back the window reaches. A-share reports are dated to the
+# calendar quarter, so six years of windows hold about twenty-four report
+# periods -- far more than the five the table shows.
 CANDIDATE_YEARS = 6
-
-# How many consecutive empty answers end the search. Three empty answers in a
-# row mean the search is not finding anything, so it stops there instead of
-# asking for every candidate period: a call takes about 1.5 seconds, and an
-# unknown symbol would otherwise cost the whole walk.
-EMPTY_ANSWERS = 3
 
 # The market snapshot is fetched as one window ending on the as-of date, not one
 # call per day: a call takes about 1.5 seconds, so a day-by-day walk would take
@@ -225,53 +218,57 @@ def _announced_periods(
 ) -> list[dict]:
     """The report periods announced by the as-of date, oldest period first.
 
-    The search walks the report periods backwards from the as-of date and stops
-    once it has enough of them, or once three consecutive periods come back
-    empty. Where one period carries several rows, the most recently announced
-    one is the current version of that report.
+    The window is one request: the statements' ``start_date`` and ``end_date``
+    bound the announcement date, so one call brings back every report
+    announced in six years -- about twenty-four periods -- instead of one call
+    per period.
+
+    Only the versions announced by the as-of date are used, and of those the
+    one with the latest announcement date is the version of that report: a
+    report restated after the as-of date is a different version, and the
+    corrected figures carry information the analyst did not have then. A
+    report period with no version announced by then has no row at all.
     """
     fields = ",".join(
         ("ts_code", "ann_date", "end_date", *(name for name, _ in spec["columns"]))
     )
+    rows, _ = client.call_stored(
+        spec["api_name"],
+        {
+            "ts_code": ts_code,
+            "start_date": _window_start(as_of).strftime("%Y%m%d"),
+            "end_date": as_of.strftime("%Y%m%d"),
+        },
+        SPECS[spec["api_name"]],
+        ts_code,
+        fields=fields,
+    )
     periods: dict[str, dict] = {}
-    empties = 0
-    for period in _candidate_periods(freq, as_of):
-        rows = client.call(
-            spec["api_name"], {"ts_code": ts_code, "period": period}, fields=fields
-        )
-        visible = [row for row in _dedupe(rows) if _announced_by(row, as_of)]
-        if not visible:
-            empties += 1
-            if empties >= EMPTY_ANSWERS:
-                break
+    for row in _dedupe(rows):
+        if not _announced_by(row, as_of):
             continue
-        empties = 0
-        for row in visible:
-            end = _end_date(row).isoformat()
-            current = periods.get(end)
-            if current is None or _ann_date(row) > _ann_date(current):
-                periods[end] = row
-        if len(periods) >= REPORT_PERIODS:
-            break
-    return [periods[end] for end in sorted(periods)]
+        end = _end_date(row).isoformat()
+        if not _wanted_period(end, freq):
+            continue
+        current = periods.get(end)
+        if current is None or _ann_date(row) > _ann_date(current):
+            periods[end] = row
+    return [periods[end] for end in sorted(periods)][-REPORT_PERIODS:]
 
 
-def _candidate_periods(freq: str, as_of: date) -> list[str]:
-    """The report period ends to ask for, newest first.
+def _window_start(as_of: date) -> date:
+    """The start of the window the statements are asked for."""
+    return as_of - timedelta(days=365 * CANDIDATE_YEARS)
 
-    A-share reports are dated to the calendar quarter, so the periods are the
-    quarter ends up to the as-of date; the annual frequency asks only for the
-    year ends.
+
+def _wanted_period(end: str, freq: str) -> bool:
+    """Whether a report period is one the caller asked for.
+
+    The annual frequency wants the year ends only: a quarter is not a year.
     """
-    annual = str(freq).lower() == "annual"
-    ends = []
-    for year in range(as_of.year, as_of.year - CANDIDATE_YEARS - 1, -1):
-        for month, day in ((12, 31), (9, 30), (6, 30), (3, 31)):
-            end = date(year, month, day)
-            if end > as_of or (annual and month != 12):
-                continue
-            ends.append(end.strftime("%Y%m%d"))
-    return ends
+    if str(freq).lower() == "annual":
+        return end.endswith("-12-31")
+    return True
 
 
 def _render_statement(
@@ -289,9 +286,10 @@ def _render_statement(
     header = (
         f"# {spec['title']} for {ts_code} ({freq} report periods, each row stating the "
         f"span it covers),\n# CNY in millions unless the row says otherwise\n"
-        f"# Tushare {spec['api_name']} announced on or before {as_of.isoformat()}, "
-        f"at the values Tushare holds for those\n# reports, which may have been corrected "
-        f"since they were first published\n"
+        f"# Tushare {spec['api_name']} announced on or before {as_of.isoformat()}: the\n"
+        f"# version of each report that had been announced by then. A report restated\n"
+        f"# after that date is a different version, kept beside the original; a report\n"
+        f"# period with no version announced by then has no row here.\n"
         f"# {amounts}\n\n"
     )
     header_row = ",".join(
@@ -329,13 +327,15 @@ def _span(end: date, api_name: str = "") -> str:
 def _market_snapshot(client: TushareClient, ts_code: str, as_of: date) -> dict | None:
     """The daily_basic row of the last trading day on or before the as-of date."""
     start = as_of - timedelta(days=DAILY_BASIC_WINDOW_DAYS)
-    rows = client.call(
+    rows, _ = client.call_stored(
         "daily_basic",
         {
             "ts_code": ts_code,
             "start_date": start.strftime("%Y%m%d"),
             "end_date": as_of.strftime("%Y%m%d"),
         },
+        SPECS["daily_basic"],
+        ts_code,
         fields=",".join(("ts_code", "trade_date", *DAILY_BASIC_FIELDS)),
     )
     on_or_before = [row for row in rows if _trade_date(row) <= as_of]
@@ -345,21 +345,36 @@ def _market_snapshot(client: TushareClient, ts_code: str, as_of: date) -> dict |
 
 
 def _reported_fundamentals(client: TushareClient, ts_code: str, as_of: date) -> dict | None:
-    """The latest report announced by the as-of date, and the row that carries it."""
+    """The latest report announced by the as-of date, and the row that carries it.
+
+    The window is the report period: ``fina_indicator``'s ``start_date`` and
+    ``end_date`` bound the period, not the announcement date. So the rows are
+    read by their period, and the announcement date is checked on the rows
+    themselves: a version announced after the as-of date is not knowable then,
+    whatever period it belongs to.
+
+    The newest report period wins, and within it the version with the latest
+    announcement date: an old period restated after a newer one was announced
+    is still the older period.
+    """
     fields = ",".join(("ts_code", "ann_date", "end_date", *FINA_FIELDS))
-    empties = 0
-    for period in _candidate_periods("quarterly", as_of):
-        rows = client.call(
-            "fina_indicator", {"ts_code": ts_code, "period": period}, fields=fields
-        )
-        visible = [row for row in _dedupe(rows) if _announced_by(row, as_of)]
-        if not visible:
-            empties += 1
-            if empties >= EMPTY_ANSWERS:
-                break
-            continue
-        return max(visible, key=_ann_date)
-    return None
+    rows, _ = client.call_stored(
+        "fina_indicator",
+        {
+            "ts_code": ts_code,
+            "start_date": _window_start(as_of).strftime("%Y%m%d"),
+            "end_date": as_of.strftime("%Y%m%d"),
+        },
+        SPECS["fina_indicator"],
+        ts_code,
+        fields=fields,
+    )
+    visible = [row for row in _dedupe(rows) if _announced_by(row, as_of)]
+    if not visible:
+        return None
+    newest = max(_end_date(row) for row in visible)
+    same_period = [row for row in visible if _end_date(row) == newest]
+    return max(same_period, key=_ann_date)
 
 
 def _render_fundamentals(
@@ -397,8 +412,9 @@ def _render_fundamentals(
             f"announced {announced}, Tushare fina_indicator"
         )
         header.append(
-            "# The reported figures are the values Tushare holds for that report; the\n"
-            "# interface does not report whether a figure was later corrected."
+            "# The reported figures are the version of that report that had been announced\n"
+            "# by then; a report restated afterwards is a different version, kept beside\n"
+            "# the original."
         )
         fields.extend(_reported_fields(reported, announced))
     header.append("# Money is in the main currency unit (CNY).")
