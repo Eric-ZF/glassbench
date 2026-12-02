@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -60,6 +61,8 @@ from pathlib import Path
 from tradingagents.dataflows.files import locked, replace_file
 
 from .settings import ENGINE_STATE_DIR
+
+log = logging.getLogger("deskapp.tushare_store")
 
 # Where the store keeps its data: a directory under the engine's state
 # directory, beside the other caches the desk keeps there.
@@ -102,6 +105,14 @@ class DatasetSpec:
     window open, so a restatement of the newest rows reaches the store, and
     ``"always"`` asks for the whole window every time, which is what a
     statement needs.
+
+    ``keep_short`` says whether an answer that came back at the interface's
+    row cap confirms the range it was asked for. It does for the headline
+    feed, and only for it: the feed keeps only its newest rows, so the rows
+    it dropped are the old end of the window, and a later request can never
+    bring them back. Asking for that range again is a wasted call on the
+    account's tightest quota. Every other dataset asks again, because its
+    rows may be the rows that are missing.
     """
 
     name: str
@@ -109,6 +120,7 @@ class DatasetSpec:
     date_field: str
     refresh: str
     tail_days: int = 5
+    keep_short: bool = False
 
 
 SPECS: dict[str, DatasetSpec] = {
@@ -125,7 +137,17 @@ SPECS: dict[str, DatasetSpec] = {
         "report_date",
         "tail",
     ),
-    "major_news": DatasetSpec("major_news", ("title", "src", "pub_time"), "pub_time", "tail"),
+    "major_news": DatasetSpec(
+        "major_news",
+        ("title", "src", "pub_time"),
+        "pub_time",
+        "tail",
+        # The feed keeps only its newest rows, so the old end of a window can
+        # never be fetched again: it is not fetched again, and a short answer
+        # keeps the range it was asked for.
+        tail_days=0,
+        keep_short=True,
+    ),
 }
 
 
@@ -233,9 +255,14 @@ class TushareStore:
         nothing -- the range may hold rows that were dropped -- so it is left
         out, and the range is asked for again.
 
-        A row that cannot be told apart -- it has no key field, or its date
-        cannot be read -- is refused before anything is written, so a bad row
-        never lands half in the store.
+        A row that cannot be told apart -- it has no key field -- is left out
+        with a warning, and the rows around it are stored: one malformed row
+        from the vendor must not cost the whole answer. It does not land
+        either, because it would be keyed on an empty string, where it would
+        collide with every other row that has no key. A row whose date
+        cannot be read is a different thing: the answer's date column is
+        broken, so the answer as a whole cannot be placed in the dataset's
+        timeline, and the batch is refused.
 
         The write is a read-merge-replace under a lock, so two runs writing
         the same ticker at once lose nothing and leave a file that still
@@ -246,10 +273,7 @@ class TushareStore:
         fetched again.
         """
         spec = _spec(dataset)
-        incoming = list(rows)
-        for row in incoming:
-            _row_key(row, spec)   # a row with no key cannot be told apart
-            _row_date(row, spec)  # a row with no day cannot be placed
+        incoming = _placeable(rows, spec)
         directory = self._write_directory(ts_code, name)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{spec.name}.csv"
@@ -472,11 +496,36 @@ def _format(day: date, template: str) -> str:
     return day.isoformat() if "-" in str(template) else day.strftime("%Y%m%d")
 
 
+def _placeable(rows: list[dict], spec: DatasetSpec) -> list[dict]:
+    """The rows that can be placed in the dataset, and a warning for the ones that cannot.
+
+    A row that cannot be told apart -- it has none of the key fields -- has
+    no identity: it is left out, with a warning, and the rows around it are
+    stored. It must not land on an empty key, where it would collide with
+    every other row that has no key either.
+
+    A row whose day cannot be read is a different thing: the answer's date
+    column is broken, and the answer as a whole cannot be placed in the
+    dataset's timeline. That refuses the batch, and the caller turns the
+    refusal into the engine's "the vendor could not answer".
+    """
+    placeable = []
+    for row in rows:
+        try:
+            _row_key(row, spec)
+        except ValueError as exc:
+            log.warning("Tushare store: a %s row was left out: %s", spec.name, exc)
+            continue
+        _row_date(row, spec)
+        placeable.append(row)
+    return placeable
+
+
 def _row_key(row: dict, spec: DatasetSpec) -> tuple[str, ...]:
     """The fields that tell a row apart from its neighbours.
 
     A row that has none of them cannot be told apart from any other row that
-    has none of them, so it is refused instead of being keyed on an empty
+    has none of them, so it is left out rather than keyed on an empty
     string: two such rows would quietly become one.
     """
     key: list[str] = []

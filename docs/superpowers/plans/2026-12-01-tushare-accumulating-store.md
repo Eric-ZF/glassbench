@@ -19,7 +19,7 @@
 |---|---|
 | **报表去重键** | **(报告期, 公告日) 并存**——同一报告期的不同公告日版本都留着，vendor 按 `ann_date <= as_of` 取最大的那个。这样能得到"当时公告的值"，而不是"今天更正后的值" |
 | **文件组织** | **单文件滚动 + 索引**：每个数据集一个 CSV（`daily.csv`），加一个 `daily.index.json` 记录已覆盖区间（算缺口不必扫全部行） |
-| **回源校准** | **尾部总从 API 取**：run 的 as-of 窗口尾部（最近几天）总是回源，历史部分信任本地 |
+| **回源校准** | **尾部总从 API 取**：run 的 as-of 窗口尾部（最近几天）总是回源，历史部分信任本地。**例外是市场头条**：它只保留最新的行，窗口旧端永远补不回来，所以它不回源尾部（`tail_days=0`），截断的回答也确认它那一段（`keep_short=True`）——见 Task 2 |
 
 **三项之外的关键后果**：为拿到"当时那版"，三大报表要**同时取 `report_type=1`（最新版）和 `report_type=5`（调整前原版）**，两版按 (报告期, 公告日) 一起存。`backend/tools/tushare_probe_restatement.py` 探测 `report_type=5` 的 `ann_date` 是不是原始公告日——**跑完再开工 Task 4**（它决定并存方案实际能做到哪一步）。
 
@@ -106,6 +106,7 @@ class DatasetSpec:
     date_field: str       # 覆盖区间用的日期字段
     refresh: str          # "tail" | "always"
     tail_days: int = 5
+    keep_short: bool = False   # 截断的回答是否确认它那一段（只有市场头条是 True）
 
 SPECS: dict[str, DatasetSpec] = {...}   # 见下表
 
@@ -131,6 +132,9 @@ class TushareStore:
 | `report_rc` | `("report_date", "org_name", "report_title", "quarter")` | `report_date` | tail |
 | `major_news` | `("title", "src", "pub_time")` | `pub_time` | tail |
 
+（`major_news` 的 `tail_days=0`、`keep_short=True`：它只保留最新的行，窗口旧端永远补不回来，
+回源是浪费，截断的回答也确认它那一段。）
+
 **要求：**
 - 目录：`<STORE_ROOT>/<CODE>_<NAME>/<dataset>.csv` + `<dataset>.index.json`；无标的归属的数据集放 `<STORE_ROOT>/_market/`
 - **查找以代码为准**：`<CODE>_<NAME>` 里的名字只作展示；改名后不得产生第二个目录（用一个 `symbols.json` 记 code → 目录名）
@@ -139,7 +143,14 @@ class TushareStore:
 - **覆盖区间记的是"问过并拿到完整回答的区间"**（`merge(..., covered=(start, end))`），
   **不是"行跨到的区间"**：交易日窗口里没有周末的行，按行跨度记账会让下一轮以为历史不全，
   每次重拉整个窗口，累积存储白做。**截断的回答不确认任何区间**（`covered=None`）——它可能丢了行
+  （**例外：市场头条**——它丢掉的行是窗口旧端，再也补不回来，所以它确认自己那一段）
+- **一条畸形厂商行不许拖垮整个回答**：定位不了的行（键字段缺失/为空）**跳过 + 一条 warning**，
+  其余的行照常写入（坏行不落进存储：空键会让它和别的坏行悄悄撞成一行）；
+  **日期读不出来的行拒绝整批**（日期是整个数据集的排序依据，整批都放不进去），
+  客户端把存储抛出的 `ValueError` / `OSError` 转成引擎的 `VendorUnavailableError`
+  ——**裸异常不许穿出客户端**
 - `gap(start, end)`：返回本地覆盖区间**与请求窗口的差集**——`refresh="tail"` 时还要额外把窗口最后 `tail_days` 天算作缺口；`refresh="always"` 时返回整个窗口
+  （`tail_days=0` 的数据集没有尾部：窗口覆盖了，一个请求都不发）
 - 并发：写入用 `backend/deskapp/files.py` 的 `locked` 锁住该数据集文件；写入是"读-合并-原子替换"（写临时文件后 `os.replace`）
 - 索引文件 `{"covered": [["20240101", "20251231"]], "rows": 244, "types": {"close": "float"}, "nullable": ["vol"]}`
   （`covered` 是**已确认的区间列表**；`types` 记每个字段的类型，`nullable` 记在有些行里没有的字段——没有类型表，数字读回来就是字符串）
@@ -172,19 +183,34 @@ git commit -m "Tushare store: accumulate a ticker's data in one place, keyed by 
   读本地 → 算缺口 → 只请求缺口 → 合并写回 → 返回窗口内的行
   - 窗口 = `params["start_date"]`/`params["end_date"]`
   - **回答完整（cap is None）→ `merge(..., covered=缺口那一段)`；回答截断 → `covered=None`**
-    （截断的回答不确认任何区间 → 那一段继续被问）
+    （截断的回答不确认任何区间 → 那一段继续被问。
+    **例外：`spec.keep_short` 的数据集**——市场头条只保留最新的行，它丢掉的旧端再也补不回来，
+    所以它确认自己那一段）
   - `covered` 记的是**这次实际取的那一段**，不是整个窗口
+    （两者在存储里不可区分：缺口之外的窗口部分必然已覆盖 → `旧 ∪ 缺口 ≡ 旧 ∪ 窗口`。
+    **可观察的规则只有一条**：完整回答确认、截断回答什么都不确认）
+  - **窗口的行数撞到接口上限就报 cap**，哪怕这次什么都没取（全从存储读的）——
+    "这个窗口可能缺行"这句话不会因为走了存储就消失
+  - **存储抛出的 `ValueError` / `OSError` 转成 `VendorUnavailableError`**：裸异常不许穿出客户端
 - 新增 `TushareStore.name_of(ts_code) -> str | None`：目录名里的股票中文名
 - 现有 `call()` / `call_capped()` 的**行为**（错误映射、限流、`fields` 透传、缺列报错、拆窗）**必须不变**
 
 **要求：**
-- 客户端不再读 `state/tushare_data_cache/`（缓存机器下线）。**旧目录这一轮不删**——
-  它是可再生的死状态，删运行期状态要用户点名授权，最后由控制者处理
+- 客户端不再读 `state/tushare_data_cache/`（缓存机器下线）。**旧目录不删**——
+  它是 8 KB、一个文件、没有任何代码引用（2026-12-02 核对过），
+  删它只是整洁问题，不值得为它动运行期状态
 - 限流与错误映射一字不改（Task 3 的评审逐条验证过）
 - `call_stored` 的缺口计算委托给 store 的 `gap()`，**客户端不知道去重键是什么**（那是数据集的知识，在 `SPECS` 里）
 - **股票中文名**：取一次 `stock_basic`（`fields="ts_code,name"`，实测可用），
-  写进目录名；取失败**不许拖垮 run**（warning + 目录退化成 `<CODE>`）；空代码不取名字
-- 头条（`major_news`）改走 `call_stored`——配额 40 次/天，参数键缓存下线后没人接手就会烧穿
+  写进目录名；取失败**不许拖垮 run**（warning + 目录退化成 `<CODE>`）；空代码不取名字。
+  **只在这个标的还没有目录时取**：目录名第一次写入就钉死、永不重命名，
+  之后再取到的名字会被丢弃，白花一次调用
+- **一条畸形厂商行不许拖垮整个回答**：存储跳过定位不了的行（warning），
+  其余行照常写入；客户端把存储的 `ValueError`/`OSError` 转成 `VendorUnavailableError`
+- 头条（`major_news`）改走 `call_stored`——配额 40 次/天，参数键缓存下线后没人接手就会烧穿。
+  它**不回源尾部**（`tail_days=0`）：同一个窗口第二次直接读存储，一个请求都不发；
+  窗口往前滑一天时只取那一天。截断的回答**确认它那一段**（`keep_short=True`）：
+  它丢掉的旧端永远补不回来，再问一次是纯浪费
 
 - [ ] **Step 1: 写失败的测试**
 - [ ] **Step 2: 运行确认失败**

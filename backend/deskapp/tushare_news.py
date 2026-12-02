@@ -31,10 +31,11 @@ need separately paid permissions, so this vendor never asks for them.
 The headline feed is the one with the tight quota (40 calls a day, 30 an hour,
 20 a minute on this account), so the global feed goes through the desk's local
 store: a window is fetched once, and the rest of the day's runs read it from
-the store and ask the vendor only for the newest days of it. The
-research-report feed is not on the store yet -- a report published during the
-day must still be in a later run's answer, and that feed's quota is not the
-tight one.
+the store without spending a call. The feed keeps only its newest rows, so
+the old end of a window can never be fetched again -- asking for it again is
+a wasted call on the account's tightest quota. The research-report feed is not
+on the store yet -- a report published during the day must still be in a later
+run's answer, and that feed's quota is not the tight one.
 
 **A window that comes back at the feed's row cap is served with a note, not
 refused.** The feed does not say how many rows it dropped, so the answer says

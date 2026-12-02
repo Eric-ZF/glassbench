@@ -570,6 +570,12 @@ def _headline_payload(count, day):
                     [[row["title"], row["src"], row["pub_time"]] for row in _headlines(count, day)])
 
 
+def _daily_payload(count, days=31):
+    """A Tushare answer with bars spread over the days of a January window."""
+    items = [[f"202401{(n % days) + 1:02d}", f"{n}.00"] for n in range(count)]
+    return _payload(["trade_date", "close"], items)
+
+
 class TushareStoredCalls(unittest.TestCase):
     """The client reads the store first and asks the vendor only for what it is missing."""
 
@@ -680,22 +686,129 @@ class TushareStoredCalls(unittest.TestCase):
         whole window instead of only its tail.
         """
         client, transport = self._client({
-            "major_news": [_headline_payload(800, "2024-01-01")],
+            "daily": [_daily_payload(6000)],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
         })
-        window = {"start_date": "20240101", "end_date": "20240131"}
+        window = self._window("20240101", "20240131")
 
-        _, first_cap = client.call_stored("major_news", window,
-                                          tushare_store.SPECS["major_news"], "")
-        client.call_stored("major_news", window, tushare_store.SPECS["major_news"], "")
+        _, first_cap = self._daily(client, window)
+        self._daily(client, window)
 
-        self.assertEqual(first_cap, 800, "the answer says it is short")
-        self.assertEqual(self.store.covered("", "major_news"), [],
+        self.assertEqual(first_cap, 6000, "the answer says it is short")
+        self.assertEqual(self.store.covered(self.CODE, "daily"), [],
                          "a short answer confirms nothing")
-        windows = [params for params in transport.asked("major_news")
+        windows = [params for params in transport.asked("daily")
                    if (params["start_date"], params["end_date"]) == ("20240101", "20240131")]
         self.assertEqual(len(windows), 2, "the window was asked for twice")
         self.assertEqual(windows[1]["start_date"], "20240101",
                          "the whole window is asked again, not only its tail")
+
+    def test_a_malformed_headline_does_not_kill_the_run(self):
+        """A headline the store cannot tell apart is left out; the rest stands.
+
+        A vendor that sends a row with no title must not take the whole
+        answer with it: the rows around it are good, and they are stored.
+        """
+        payload = _payload(["title", "src", "pub_time"], [
+            ["头条一", "凤凰财经", "2024-01-02 09:00:00"],
+            ["", "凤凰财经", "2024-01-02 09:00:00"],
+            ["头条二", "凤凰财经", "2024-01-03 09:00:00"],
+        ])
+        client, transport = self._client({"major_news": [payload]})
+
+        rows, cap = client.call_stored("major_news", {"start_date": "20240101", "end_date": "20240131"},
+                                       tushare_store.SPECS["major_news"], "")
+
+        self.assertEqual(len(rows), 2, "the headlines that could be told apart are stored")
+        self.assertIsNone(cap)
+        self.assertEqual(self.store.covered("", "major_news"), [("20240101", "20240131")])
+
+    def test_a_headline_whose_day_cannot_be_read_is_a_vendor_failure(self):
+        """A row the store cannot place is the engine's error type, not a bare one.
+
+        The date is the column the whole dataset is organised by, so an
+        answer that carries a day nobody can read is refused -- and the
+        refusal must reach the router as the engine's "the vendor could not
+        answer", not as a Python error.
+        """
+        payload = _payload(["title", "src", "pub_time"], [
+            ["头条一", "凤凰财经", "not a time"],
+        ])
+        client, transport = self._client({"major_news": [payload]})
+
+        with self.assertRaises(VendorUnavailableError):
+            client.call_stored("major_news", {"start_date": "20240101", "end_date": "20240131"},
+                               tushare_store.SPECS["major_news"], "")
+
+    def test_a_store_file_that_cannot_be_read_is_a_vendor_failure(self):
+        """A file the store cannot open is the engine's error type, not a bare one.
+
+        The store refuses to answer with an empty dataset when a file cannot
+        be read -- the rows in it are still there -- so the refusal reaches
+        the router as the engine's "the vendor could not answer".
+        """
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+        real_open = Path.open
+
+        def refuse(this, *args, **kwargs):
+            # What happens when another process holds the file open.
+            if this.name.endswith(".csv"):
+                raise PermissionError("held open")
+            return real_open(this, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", refuse):
+            with self.assertRaises(VendorUnavailableError):
+                self._daily(client, self._window("20240101", "20240110"))
+
+    def test_the_headline_window_is_fetched_once_and_read_from_the_store_afterwards(self):
+        """The headline feed allows 40 calls a day: the second run must not spend one.
+
+        The feed keeps only its newest rows, so the old end of the window can
+        never be fetched again: asking for it again is a wasted call. The
+        store holds the window, and the same window is read from it.
+        """
+        client, transport = self._client({
+            "major_news": [_headline_payload(5, "2024-01-02")],
+        })
+        window = {"start_date": "20240101", "end_date": "20240131"}
+
+        first, first_cap = client.call_stored("major_news", window,
+                                              tushare_store.SPECS["major_news"], "")
+        second, second_cap = client.call_stored("major_news", window,
+                                                tushare_store.SPECS["major_news"], "")
+        third, third_cap = client.call_stored("major_news", window,
+                                              tushare_store.SPECS["major_news"], "")
+
+        self.assertEqual(len(transport.asked("major_news")), 1, "the window was fetched once")
+        self.assertEqual([len(first), len(second), len(third)], [5, 5, 5])
+        self.assertEqual([first_cap, second_cap, third_cap], [None, None, None])
+
+    def test_a_capped_headline_window_is_not_asked_for_again(self):
+        """A short answer from the headline feed keeps its range: asking cannot help.
+
+        The feed dropped rows it will never serve again, so the range it was
+        asked for is confirmed: it is not fetched a second time.
+        """
+        client, transport = self._client({
+            "major_news": [_headline_payload(800, "2024-01-02")],
+        })
+        window = {"start_date": "20240101", "end_date": "20240131"}
+
+        first, first_cap = client.call_stored("major_news", window,
+                                              tushare_store.SPECS["major_news"], "")
+        second, second_cap = client.call_stored("major_news", window,
+                                                tushare_store.SPECS["major_news"], "")
+
+        self.assertEqual(len(transport.asked("major_news")), 3, "the window and its two halves")
+        self.assertEqual(first_cap, 800)
+        self.assertEqual(len(first), 800)
+        self.assertEqual(second_cap, 800, "the answer still says the window may hold more")
+        self.assertEqual(len(second), 800)
+        self.assertEqual(self.store.covered("", "major_news"), [("20240101", "20240131")],
+                         "the range is kept: the rows it dropped can never be fetched")
 
     def test_a_row_the_store_holds_from_later_is_not_in_the_answer(self):
         """The store holds rows from after the window; the answer is the window's rows.
@@ -763,17 +876,20 @@ class TushareStoredCalls(unittest.TestCase):
             "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
             "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
         })
-        window = self._window("20240101", "20240131")
 
-        self._daily(client, window)
-        self._daily(client, window)
+        for start in ("20240101", "20240108", "20240115"):
+            self._daily(client, self._window(start, "20240131"))
 
         self.assertEqual(len(transport.asked("stock_basic")), 1,
                          "the name is fetched once, not once per window")
         self.assertEqual(self.store.dataset_dir(self.CODE).name, f"{self.CODE}_{self.NAME}")
 
     def test_a_name_that_cannot_be_fetched_does_not_stop_the_run(self):
-        """A name is for the reader's benefit only: the data is stored without one."""
+        """A name is for the reader's benefit only: the data is stored without one.
+
+        And it is not chased: the directory a ticker is first written to is
+        never renamed, so a name fetched later would be thrown away.
+        """
         client, transport = self._client({
             "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
             "stock_basic": [_error(40203, "抱歉，您没有接口(stock_basic)访问权限")],
@@ -781,6 +897,7 @@ class TushareStoredCalls(unittest.TestCase):
 
         with self.assertLogs("deskapp.tushare_client", level="WARNING") as logs:
             rows, cap = self._daily(client, self._window("20240101", "20240110"))
+        self._daily(client, self._window("20240101", "20240120"))
 
         self.assertEqual([row["trade_date"] for row in rows], ["20240102"])
         self.assertIsNone(cap)
@@ -788,14 +905,16 @@ class TushareStoredCalls(unittest.TestCase):
                         "the failure is said out loud")
         self.assertEqual(self.store.dataset_dir(self.CODE).name, self.CODE,
                          "the directory is the code alone")
-        self.assertEqual(len(transport.asked("daily")), 1, "the data was fetched all the same")
+        self.assertEqual(len(transport.asked("stock_basic")), 1,
+                         "the name is not fetched again: the directory is already fixed")
+        self.assertEqual(len(transport.asked("daily")), 2, "the data was fetched all the same")
 
     def test_a_truncated_answer_from_the_store_still_says_it_is_truncated(self):
         """The store must not turn a short answer into a whole one.
 
-        A truncated answer confirms nothing, so the range is asked for again
-        -- and the answer that comes back has to say it is short, or the
-        truncation would be invisible.
+        A truncated answer says it is short, and it says so again when the
+        window is read from the store: the rows the feed dropped are rows the
+        desk may never see, so the answer must not read as the whole window.
         """
         client, transport = self._client({
             "major_news": [_headline_payload(800, "2024-01-01")],
@@ -810,8 +929,8 @@ class TushareStoredCalls(unittest.TestCase):
         self.assertEqual(first_cap, 800)
         self.assertEqual(second_cap, 800, "the answer still says it is short")
         self.assertEqual(len(second), 800)
-        self.assertEqual(len(transport.asked("major_news")), 2,
-                         "the range was asked for again: a short answer confirms nothing")
+        self.assertEqual(len(transport.asked("major_news")), 1,
+                         "the feed keeps its range: the rows it dropped are gone for good")
 
 
 # The day the vendor's clock is fixed to. A test that pins "today" cannot have
@@ -1877,6 +1996,7 @@ class _FakeNews:
         self.unavailable = set(unavailable)
         self.capped = set(capped)
         self.calls = []
+        self.stored = []
 
     def call(self, api_name, params, fields=""):
         self.calls.append((api_name, dict(params), fields))
@@ -1900,8 +2020,10 @@ class _FakeNews:
         """The rows and the cap, as the client answers them from the store.
 
         The fake stands in for the whole client, so the store is not here: the
-        rows it was given are the rows the window holds.
+        rows it was given are the rows the window holds. What the client
+        asked of the store is recorded, so the wiring can be pinned.
         """
+        self.stored.append((api_name, dict(params), spec, ts_code, fields))
         return self.call_capped(api_name, params, fields)
 
 
@@ -2360,13 +2482,13 @@ class TushareNews(unittest.TestCase):
         self.assertIn("No market-wide headlines found between 2025-11-23 and 2025-11-30", text)
         self.assertNotIn("No global news found", text)
 
-    def test_the_global_news_is_fetched_again_only_for_the_newest_days(self):
-        """The store holds the window, so the next run asks the vendor for less.
+    def test_the_global_news_is_fetched_once_and_read_from_the_store_afterwards(self):
+        """The headline feed allows 40 calls a day; the second run must not spend one.
 
-        The headline feed allows 40 calls a day, and the news analyst asks for
-        the global news several times a run: a window that is fetched whole
-        every time would spend the account's quota in minutes. The store keeps
-        the window, so the second run asks only for the newest days of it.
+        The feed keeps only its newest rows, so the old end of the window can
+        never be fetched again: asking for it again is a wasted call. The
+        store holds the window, and the rest of the day's runs read it from
+        there.
         """
         calls = []
 
@@ -2386,12 +2508,54 @@ class TushareNews(unittest.TestCase):
                 first = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
                 second = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
         self.assertEqual(first, second)
-        self.assertEqual(len(calls), 2, "the window was fetched twice")
+        self.assertEqual(len(calls), 1, "the window was fetched once")
         self.assertEqual(calls[0][1]["start_date"], "20251123")
         self.assertEqual(calls[0][1]["end_date"], "20251130")
-        self.assertEqual(calls[1][1]["start_date"], "20251126",
-                         "the second run asks only for the newest days of the window")
-        self.assertEqual(calls[1][1]["end_date"], "20251130")
+
+    def test_a_capped_global_feed_still_says_the_window_may_hold_more(self):
+        """The note does not disappear because the answer came from the store.
+
+        The window holds as many headlines as the feed's cap allows, so it
+        may hold more than the desk has: the answer says so, whether the
+        rows came from the vendor or from the store.
+        """
+        calls = []
+
+        def post(self, api_name, params, fields=""):
+            calls.append((api_name, dict(params), fields))
+            items = [[f"头条{n}", "2025-11-28 09:00:00", "凤凰财经", "https://example.com/x"]
+                     for n in range(800)]
+            return _payload(["title", "pub_time", "src", "url"], items)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = tushare_store.TushareStore(root=Path(tmp))
+            with mock.patch.object(tushare_client, "_store", return_value=store), \
+                    mock.patch.object(tushare_news, "_CLIENT", None), \
+                    mock.patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token"}), \
+                    mock.patch.object(tushare_client.TushareClient, "_post", post), \
+                    mock.patch.object(tushare_news, "get_config",
+                                      return_value={"global_news_article_limit": 1000}):
+                first = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
+                second = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
+        self.assertIn("came back at its cap of 800 rows", first)
+        self.assertIn("came back at its cap of 800 rows", second)
+        self.assertEqual(len(calls), 3, "the window and its two halves, and no more")
+
+    def test_the_headlines_go_through_the_store_without_a_ticker(self):
+        """The headline feed is the market's: it goes into the store's market directory.
+
+        The spec is the feed's own -- it says how its rows are told apart and
+        how fresh they must be -- and there is no ticker to name.
+        """
+        fake = _FakeNews(major_news=[_major_news_row("2025-11-27 23:58:13", "零跑董事长回应一汽入股")])
+
+        self._global(fake, as_of="2025-11-27", look_back=7)
+
+        api_name, params, spec, ts_code, fields = fake.stored[0]
+        self.assertEqual(api_name, "major_news")
+        self.assertIs(spec, tushare_store.SPECS["major_news"])
+        self.assertEqual(ts_code, "", "the headline feed belongs to no ticker")
+        self.assertEqual(fields, tushare_news.MAJOR_NEWS_FIELDS)
 
 
 class TushareWiring(unittest.TestCase):

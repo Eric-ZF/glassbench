@@ -18,13 +18,14 @@ a permission the account already has.
 The client also owns the two things every vendor function would otherwise
 repeat: pacing the calls so the account stays under its limit, and keeping the
 answers in the local store. The store holds a ticker's data in one place, so
-a window it already holds is not fetched again: the client asks the store what
-it is missing and asks the vendor only for that. The pacing only works if the
-same client serves every call, so the vendor modules hold one client each
-rather than building one per call. The token is read from the environment
-when the request is made rather than when the client is built, so a client
-that was built before the desk loaded the token answers once the token is
-there.
+the client asks it what it is missing and asks the vendor only for that. The
+newest days of a window are fetched again every time, so that a restatement of
+them reaches the store; what the store saves is the history, and a wider
+window does not cost more calls. The pacing only works if the same client
+serves every call, so the vendor modules hold one client each rather than
+building one per call. The token is read from the environment when the
+request is made rather than when the client is built, so a client that was
+built before the desk loaded the token answers once the token is there.
 
 A window that comes back at the interface's row cap is not the whole window:
 the feed says nothing about the rows it dropped. The client splits such a
@@ -43,7 +44,9 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from tradingagents.dataflows.errors import (
     NoMarketDataError,
@@ -211,18 +214,45 @@ class TushareClient:
         ``call_capped``. An answer that came back at the cap may have dropped
         rows, so it confirms nothing: the range it was asked for is asked for
         again, because the rows it dropped may be the rows that were missing.
+        A dataset that knows the dropped rows can never be fetched again (the
+        headline feed keeps only its newest rows) says so, and keeps its range.
+
+        The cap is also reported for a window that was read from the store and
+        fetched nothing: a window holding as many rows as the interface's cap
+        allows may hold more than the desk has, and that does not change
+        because the rows came from the store.
         """
         start, end = _window_of(api_name, params)
         store = _store()
-        gap = store.gap(ts_code, spec.name, start, end)
+        gap = self._store_call(api_name, store.gap, ts_code, spec.name, start, end)
         cap: int | None = None
         if gap is not None:
             rows, cap = self.call_capped(
                 api_name, {**params, "start_date": gap[0], "end_date": gap[1]}, fields
             )
-            store.merge(ts_code, spec.name, rows, name=self._name_of(store, ts_code),
-                        covered=gap if cap is None else None)
-        return store.read(ts_code, spec.name, start, end), cap
+            covered = gap if cap is None or spec.keep_short else None
+            self._store_call(api_name, store.merge, ts_code, spec.name, rows,
+                             self._name_of(store, ts_code), covered)
+        rows = self._store_call(api_name, store.read, ts_code, spec.name, start, end)
+        if cap is None and _at_the_cap(api_name, len(rows)):
+            # The window holds as many rows as the interface's cap allows, so
+            # it may hold more than the desk has.
+            cap = ROW_CAPS.get(api_name)
+        return rows, cap
+
+    def _store_call(self, api_name: str, call: Callable[..., Any], *args: Any) -> Any:
+        """The store's answer, or the engine's "the vendor could not answer".
+
+        The store raises when it cannot do its part -- a row it cannot place,
+        a file it cannot read -- and a bare exception must not leave the
+        client: the router knows the engine's error types and nothing else.
+        """
+        try:
+            return call(*args)
+        except (ValueError, OSError) as exc:
+            raise VendorUnavailableError(
+                f"Tushare {api_name} could not be served from the local store: {exc}"
+            ) from None
 
     def _name_of(self, store: TushareStore, ts_code: str) -> str | None:
         """The ticker's Chinese name: the one its directory carries, or one that is fetched.
@@ -230,6 +260,10 @@ class TushareClient:
         The name is in the directory name, for the reader's benefit only, so a
         name that cannot be fetched must not stop the run: the directory is
         then the code alone, and the data is stored just the same.
+
+        It is fetched once. The directory a ticker is first written to is
+        never renamed, so a name fetched later would be thrown away: the name
+        is asked for only while the ticker has no directory at all.
         """
         code = str(ts_code or "").strip()
         if not code:
@@ -237,6 +271,9 @@ class TushareClient:
         known = store.name_of(code)
         if known is not None:
             return known
+        if store.dataset_dir(code).exists():
+            # The directory was fixed by an earlier write, with no name in it.
+            return None
         try:
             rows = self.call("stock_basic", {"ts_code": code}, fields="ts_code,name")
         except (NoMarketDataError, VendorNotConfiguredError, VendorUnavailableError) as exc:

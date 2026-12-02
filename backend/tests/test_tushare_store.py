@@ -293,28 +293,43 @@ class Merging(StoreTestCase):
 
 
 class Refusing(StoreTestCase):
-    """Rows the store will not take: nothing is written when it says no."""
+    """Rows the store cannot take: the ones it can place are stored anyway."""
 
-    def test_a_row_without_a_key_field_is_refused(self):
-        row = {"ts_code": CODE, "ann_date": "20241025", "revenue": "100"}
+    def test_a_row_without_a_key_field_is_left_out(self):
+        """A row that cannot be told apart is skipped; the rows around it are stored.
 
-        with self.assertRaises(ValueError):
-            self.store.merge(CODE, "income", [row])
+        One malformed row from the vendor must not cost the whole answer: the
+        rows around it are good, and they are stored. The bad row does not
+        land either -- it would be keyed on an empty string, where it would
+        collide with every other row that has no key.
+        """
+        good = _statement("20240930", "20241025", "100")
+        bad = {"ts_code": CODE, "ann_date": "20241025", "revenue": "100"}
 
-        self.assertEqual(self.store.read(CODE, "income"), [], "nothing was stored")
+        with self.assertLogs("deskapp.tushare_store", level="WARNING") as logs:
+            self.store.merge(CODE, "income", [good, bad])
 
-    def test_a_report_row_without_a_forecast_quarter_is_refused(self):
+        rows = self.store.read(CODE, "income")
+        self.assertEqual(len(rows), 1, "the good row was stored")
+        self.assertEqual(rows[0]["ann_date"], "20241025")
+        self.assertTrue(any("income" in line for line in logs.output),
+                        "the row that was left out is said out loud")
+
+    def test_a_report_row_without_a_forecast_quarter_is_left_out(self):
         row = {
             "ts_code": CODE,
             "report_date": "20251130",
             "report_title": "贵州茅台：新起点",
             "org_name": "招商证券",
         }
+        good = _report("20251130", "贵州茅台：新起点", "2026Q4")
 
-        with self.assertRaises(ValueError):
-            self.store.merge(CODE, "report_rc", [row])
+        with self.assertLogs("deskapp.tushare_store", level="WARNING"):
+            self.store.merge(CODE, "report_rc", [good, row])
 
-        self.assertEqual(self.store.read(CODE, "report_rc"), [], "nothing was stored")
+        rows = self.store.read(CODE, "report_rc")
+        self.assertEqual(len(rows), 1, "the good row was stored")
+        self.assertEqual(rows[0]["quarter"], "2026Q4")
 
     def test_a_row_with_an_unreadable_date_is_refused_and_writes_nothing(self):
         row = {"ts_code": CODE, "trade_date": "not a day", "close": "10.00"}
@@ -535,6 +550,24 @@ class Specs(unittest.TestCase):
         # of the key: without it the quarters of a report collapse into one.
         self.assertEqual(SPECS["report_rc"].key, ("report_date", "org_name", "report_title", "quarter"))
         self.assertEqual(SPECS["report_rc"].date_field, "report_date")
+
+    def test_the_headline_feed_refreshes_no_tail_and_keeps_its_short_answer(self):
+        """The headline feed keeps only its newest rows, so asking again cannot help.
+
+        The rows it drops are the old end of the window, and a later request
+        can never bring them back: asking again is a wasted call on the
+        account's tightest quota. So the feed refreshes no tail of its window,
+        and an answer that came back at its cap keeps the range it was asked
+        for.
+        """
+        self.assertEqual(SPECS["major_news"].tail_days, 0)
+        self.assertTrue(SPECS["major_news"].keep_short)
+
+    def test_the_other_datasets_keep_their_own_rules(self):
+        """A short answer confirms nothing anywhere else: only the feed knows better."""
+        self.assertEqual(SPECS["daily"].tail_days, 5)
+        self.assertFalse(SPECS["daily"].keep_short)
+        self.assertFalse(SPECS["income"].keep_short)
 
 
 if __name__ == "__main__":
