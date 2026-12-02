@@ -451,6 +451,10 @@ def _merge_rows(existing: list[dict], new: list[dict], spec: DatasetSpec) -> lis
     A new row that has the key of a row that is already there is laid over it:
     the fields it carries take their new values, and the fields it does not
     carry keep the values that were stored.
+
+    Every row ends up carrying every field the dataset has, so that a field a
+    row does not have is a value that is not there -- and not the empty text
+    that the CSV cell of a missing value looks like.
     """
     merged: dict[tuple[str, ...], dict] = {}
     for row in existing:
@@ -459,7 +463,8 @@ def _merge_rows(existing: list[dict], new: list[dict], spec: DatasetSpec) -> lis
         key = _row_key(row, spec)
         stored = merged.get(key)
         merged[key] = dict(row) if stored is None else {**stored, **row}
-    rows = list(merged.values())
+    fields = _fields(list(merged.values()))
+    rows = [{field: row.get(field) for field in fields} for row in merged.values()]
     rows.sort(key=lambda row: (_row_date(row, spec), _row_key(row, spec)))
     return rows
 
@@ -475,10 +480,17 @@ def _fields(rows: list[dict]) -> list[str]:
 
 
 def _read_csv(path: Path) -> list[dict]:
-    """The rows of a dataset file as the file holds them, or none when it is not there."""
+    """The rows of a dataset file as the file holds them.
+
+    A file that is not there holds no rows. A file that is there and cannot be
+    read is a different thing: it holds rows that cannot be seen right now. A
+    caller that took it for an empty file would write its own rows over them
+    and the accumulated history would be gone, so a read that fails is raised
+    rather than answered with an empty dataset.
+    """
     try:
         handle = path.open("r", encoding="utf-8", newline="")
-    except OSError:
+    except FileNotFoundError:
         return []
     with handle:
         reader = csv.DictReader(handle)
@@ -514,10 +526,14 @@ def _file_holds(path: Path, rows: list[dict]) -> bool:
     A write can be refused -- the file is held open by another reader, on
     Windows -- and the index must not describe rows that are not there: a
     range the store believes it covers is a range it will never fetch again.
+    A file that cannot be read confirms nothing, so the answer is no.
     """
     fields = _fields(rows)
     expected = [{field: _cell(row.get(field)) for field in fields} for row in rows]
-    return _read_csv(path) == expected
+    try:
+        return _read_csv(path) == expected
+    except OSError:
+        return False
 
 
 def _read_index(path: Path) -> dict:

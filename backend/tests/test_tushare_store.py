@@ -233,6 +233,16 @@ class Merging(StoreTestCase):
         self.assertIn("vol", header.splitlines()[0].split(","), "the column is still in the header")
         self.assertIn("amount", header.splitlines()[0].split(","), "the column is still in the header")
 
+    def test_a_field_a_row_does_not_carry_reads_back_as_missing(self):
+        wide = {"ts_code": CODE, "trade_date": "20240101", "close": "10.00", "vol": "1234.0"}
+        narrow = {"ts_code": CODE, "trade_date": "20240102", "close": "11.00"}
+
+        self.store.merge(CODE, "daily", [wide, narrow])
+
+        rows = self.store.read(CODE, "daily")
+        self.assertEqual(rows[0]["vol"], "1234.0", "the row that carries the field keeps it")
+        self.assertIsNone(rows[1]["vol"], "a field the row does not carry is not an empty string")
+
     def test_the_values_keep_their_types(self):
         row = {
             "ts_code": CODE,
@@ -288,6 +298,29 @@ class Refusing(StoreTestCase):
         directory = self.store.dataset_dir(CODE, NAME)
         self.assertFalse((directory / "daily.csv").exists(), "no rows were written")
         self.assertFalse((directory / "daily.index.json").exists(), "no index was written")
+
+
+class Unreadable(StoreTestCase):
+    """A file that cannot be read: the rows in it are still there."""
+
+    def test_a_file_that_cannot_be_read_is_not_taken_for_an_empty_one(self):
+        self.store.merge(CODE, "daily", [_daily("20240101")], name=NAME)
+        path = self.store.dataset_dir(CODE) / "daily.csv"
+        before = path.read_text(encoding="utf-8")
+        real_open = Path.open
+
+        def refuse(this, *args, **kwargs):
+            # What happens when another process holds the file open.
+            if this.name == "daily.csv":
+                raise PermissionError("held open")
+            return real_open(this, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", refuse):
+            with self.assertRaises(OSError):
+                self.store.merge(CODE, "daily", [_daily("20240102")], name=NAME)
+
+        self.assertEqual(path.read_text(encoding="utf-8"), before,
+                         "the rows that were there are still there")
 
 
 class Coverage(StoreTestCase):

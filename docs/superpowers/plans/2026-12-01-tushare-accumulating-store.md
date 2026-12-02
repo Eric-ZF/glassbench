@@ -134,10 +134,11 @@ class TushareStore:
 - 目录：`<STORE_ROOT>/<CODE>_<NAME>/<dataset>.csv` + `<dataset>.index.json`；无标的归属的数据集放 `<STORE_ROOT>/_market/`
 - **查找以代码为准**：`<CODE>_<NAME>` 里的名字只作展示；改名后不得产生第二个目录（用一个 `symbols.json` 记 code → 目录名）
 - CSV 人类可读：表头是字段名，行按 date_field 升序
-- `merge()` 按 `key` 去重（**同键新行替换旧行**），并更新索引里的覆盖区间
+- `merge()` 按 `key` 去重（**同键新行叠在旧行上**：新行带的字段取新值，新行没带的字段保留旧值），并更新索引里的覆盖区间
 - `gap(start, end)`：返回本地覆盖区间**与请求窗口的差集**——`refresh="tail"` 时还要额外把窗口最后 `tail_days` 天算作缺口；`refresh="always"` 时返回整个窗口
 - 并发：写入用 `backend/deskapp/files.py` 的 `locked` 锁住该数据集文件；写入是"读-合并-原子替换"（写临时文件后 `os.replace`）
-- 索引文件 `{"covered": ["20240101", "20251231"], "rows": 244}`
+- 索引文件 `{"covered": ["20240101", "20251231"], "rows": 244, "types": {"close": "float"}, "nullable": ["vol"]}`
+  （`types` 记每个字段的类型，`nullable` 记在有些行里没有的字段——没有类型表，数字读回来就是字符串）
 
 - [ ] **Step 1: 写失败的测试**（新建 `backend/tests/test_tushare_store.py`）
   覆盖：按 code 找目录、改名不产生第二个目录、merge 按 key 去重、覆盖区间更新、gap 在 tail 与 always 两种策略下的差异、两个线程并发 merge 不丢行、CSV 可读回
