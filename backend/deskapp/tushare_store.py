@@ -10,11 +10,11 @@ accumulated. This store keeps a ticker's data in one place:
     <STORE_ROOT>/symbols.json
 
 The CSV is written to be read: the header is the field names and the rows are
-in date order. The index says which range the dataset covers, how many rows it
-holds and what type every field has, so the caller can work out the gap
-between what it has and what it wants without reading every row.
+in date order. The index says which ranges the dataset holds in full, how many
+rows it holds and what type every field has, so the caller can work out the
+gap between what it has and what it wants without reading every row.
 
-Four rules give the store its meaning:
+Five rules give the store its meaning:
 
 * **A row is told apart by the dataset's own key** (see ``SPECS``). A report
   announced twice -- the original and the restatement -- has two keys, so both
@@ -30,6 +30,14 @@ Four rules give the store its meaning:
 * **What comes out is what went in.** A price that came in as a number comes
   back as a number, a date the vendor wrote as text comes back as text, and a
   value that was never there comes back as nothing.
+* **A range is confirmed by a whole answer, not by the rows it brought.** The
+  range the store covers is the range it asked for and got whole. The rows of
+  a window are not the window: a trading window holds no bar for the weekend
+  in it, so a store that read the span of the rows as the coverage would
+  believe the history is short on every run and ask for the whole window
+  again, and nothing would ever be saved. An answer that came back at the
+  interface's row cap confirms nothing either -- it may have dropped rows --
+  so that range is asked for again.
 
 The name in a directory is there for the reader's benefit only. The lookup is
 by code, and the first write that knows a name fixes the directory for that
@@ -149,34 +157,66 @@ class TushareStore:
         return self._root / self._resolve(code, name)
 
     # --- what the store holds ------------------------------------------------
-    def covered(self, ts_code: str, dataset: str) -> tuple[str, str] | None:
-        """The range a ticker's dataset covers, or None when it covers nothing."""
+    def covered(self, ts_code: str, dataset: str) -> list[tuple[str, str]]:
+        """The ranges the dataset holds in full.
+
+        A range is here because an answer came back whole for it: the vendor
+        was asked for it and did not come back at its row cap, so the rows for
+        that range are all the rows there are. The rows the dataset holds may
+        reach outside these ranges -- an answer that was cut short still brings
+        rows -- but only a whole answer confirms a range.
+
+        The range is the one that was asked for, not the span of the rows that
+        came back. A trading window has no bar for the weekend in it, so the
+        span of the rows is shorter than the window, and a store that read the
+        span as the coverage would ask for the whole window again on the next
+        run and never save a call.
+        """
+        return [(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
+                for start, end in self._covered_days(ts_code, dataset)]
+
+    def _covered_days(self, ts_code: str, dataset: str) -> list[tuple[date, date]]:
+        """The ranges the dataset covers in full, as days."""
         spec = _spec(dataset)
         entry = _read_index(self.dataset_dir(ts_code) / f"{spec.name}.index.json")
-        covered = entry.get("covered")
-        if not isinstance(covered, list) or len(covered) != 2:
-            return None
-        return (str(covered[0]), str(covered[1]))
+        return _ranges_of(entry)
 
-    def read(self, ts_code: str, dataset: str) -> list[dict]:
+    def read(self, ts_code: str, dataset: str, start: str | None = None,
+             end: str | None = None) -> list[dict]:
         """The rows a ticker has for a dataset, in date order.
 
         The values are the ones the file holds, with the types they were
         merged in with: a price that came in as a number is a number again, a
         date the vendor wrote as text is text again, and a value that was
         never there is None.
+
+        With a window, only the rows that fall in it are returned: the store
+        holds everything that was ever fetched for the ticker, and a caller
+        that asked for a window wants that window.
         """
         spec = _spec(dataset)
-        return _read_dataset(self.dataset_dir(ts_code), spec)
+        rows = _read_dataset(self.dataset_dir(ts_code), spec)
+        if start is None and end is None:
+            return rows
+        window_start = _parse_date(start) if start else None
+        window_end = _parse_date(end) if end else None
+        return [row for row in rows if _in_window(row, spec, window_start, window_end)]
 
     # --- what goes in --------------------------------------------------------
-    def merge(self, ts_code: str, dataset: str, rows: list[dict], name: str | None = None) -> list[dict]:
+    def merge(self, ts_code: str, dataset: str, rows: list[dict], name: str | None = None,
+              covered: tuple[str, str] | None = None) -> list[dict]:
         """Add rows to a dataset and return what the dataset holds afterwards.
 
         A row whose key the dataset already holds is laid over the one that is
         there: the fields the new row carries take their new values and the
         fields it does not carry keep the values that were stored. A row with a
         new key is added.
+
+        ``covered`` names the range the answer came back whole for, and that
+        range is confirmed: the store can answer it without asking the vendor
+        again. An answer that came back at the interface's row cap confirms
+        nothing -- the range may hold rows that were dropped -- so it is left
+        out, and the range is asked for again.
 
         A row that cannot be told apart -- it has no key field, or its date
         cannot be read -- is refused before anything is written, so a bad row
@@ -203,15 +243,21 @@ class TushareStore:
             merged = _merge_rows(_read_dataset(directory, spec), incoming, spec)
             if merged:
                 _write_csv(path, merged)
-                if _file_holds(path, merged):
-                    _write_index(index_path, merged, spec)
+                if not _file_holds(path, merged):
+                    return _read_dataset(directory, spec)
+            ranges = _ranges_of(_read_index(index_path))
+            if covered:
+                window = (_parse_date(covered[0]), _parse_date(covered[1]))
+                if window[0] is not None and window[1] is not None and window[0] <= window[1]:
+                    ranges = _with(ranges, (window[0], window[1]))
+            _write_index(index_path, merged, spec, ranges)
             return _read_dataset(directory, spec)
 
     # --- what is missing -----------------------------------------------------
     def gap(self, ts_code: str, dataset: str, start: str, end: str) -> tuple[str, str] | None:
         """The part of a window the store cannot answer, or None when there is none.
 
-        The gap is the part of the window the store does not cover, plus the
+        The gap is the part of the window the store has not confirmed, plus the
         tail of the window for a dataset that refreshes it: the newest rows are
         fetched again, so a restatement of them reaches the store. A statement
         is fetched whole, every time, because the vendor may have restated it.
@@ -230,20 +276,10 @@ class TushareStore:
         if spec.refresh == "always":
             return (start, end)
 
-        pieces: list[tuple[date, date]] = []
-        covered = self.covered(ts_code, dataset)
-        if covered is None:
-            pieces.append((window_start, window_end))
-        else:
-            covered_start = _parse_date(covered[0])
-            covered_end = _parse_date(covered[1])
-            if covered_start is not None and window_start < covered_start:
-                pieces.append((window_start, covered_start - timedelta(days=1)))
-            if covered_end is not None and window_end > covered_end:
-                pieces.append((covered_end + timedelta(days=1), window_end))
+        pieces = _missing(window_start, window_end, self._covered_days(ts_code, dataset))
         if spec.tail_days > 0:
             tail_start = max(window_start, window_end - timedelta(days=spec.tail_days - 1))
-            pieces.append((tail_start, window_end))
+            pieces = _with(pieces, (tail_start, window_end))
         if not pieces:
             return None
         first = min(piece[0] for piece in pieces)
@@ -549,12 +585,13 @@ def _read_index(path: Path) -> dict:
     return entry if isinstance(entry, dict) else {}
 
 
-def _write_index(path: Path, rows: list[dict], spec: DatasetSpec) -> None:
-    """Write the index: the range the dataset covers, how many rows it holds, and the type of every field."""
-    days = [_row_date(row, spec) for row in rows]
+def _write_index(path: Path, rows: list[dict], spec: DatasetSpec,
+                 ranges: list[tuple[date, date]]) -> None:
+    """Write the index: the ranges the dataset covers in full, how many rows it holds,
+    and the type of every field."""
     types, nullable = _types_of(rows)
     entry = {
-        "covered": [min(days).strftime("%Y%m%d"), max(days).strftime("%Y%m%d")] if days else [],
+        "covered": [[start.strftime("%Y%m%d"), end.strftime("%Y%m%d")] for start, end in ranges],
         "rows": len(rows),
         "types": types,
         "nullable": nullable,
@@ -562,6 +599,68 @@ def _write_index(path: Path, rows: list[dict], spec: DatasetSpec) -> None:
     replace_file(path, lambda temp: Path(temp).write_text(
         json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     ))
+
+
+def _ranges_of(index: dict) -> list[tuple[date, date]]:
+    """The ranges an index records, as days and in order."""
+    raw = index.get("covered")
+    if not isinstance(raw, list):
+        return []
+    ranges: list[tuple[date, date]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        start, end = _parse_date(item[0]), _parse_date(item[1])
+        if start is not None and end is not None and start <= end:
+            ranges.append((start, end))
+    return sorted(ranges)
+
+
+def _with(ranges: list[tuple[date, date]], extra: tuple[date, date]) -> list[tuple[date, date]]:
+    """The ranges with one more in them, the ones that meet merged into one."""
+    merged: list[tuple[date, date]] = []
+    for start, end in sorted(ranges + [extra]):
+        if merged and start <= merged[-1][1] + timedelta(days=1):
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _missing(start: date, end: date, ranges: list[tuple[date, date]]) -> list[tuple[date, date]]:
+    """The parts of a window that none of the ranges covers."""
+    pieces: list[tuple[date, date]] = []
+    cursor = start
+    for covered_start, covered_end in ranges:
+        if covered_end < cursor:
+            continue
+        if covered_start > end:
+            break
+        if covered_start > cursor:
+            pieces.append((cursor, covered_start - timedelta(days=1)))
+        cursor = max(cursor, covered_end + timedelta(days=1))
+        if cursor > end:
+            break
+    if cursor <= end:
+        pieces.append((cursor, end))
+    return pieces
+
+
+def _in_window(row: dict, spec: DatasetSpec, start: date | None, end: date | None) -> bool:
+    """Whether a row falls inside a window.
+
+    A row whose day cannot be read is not in the window: the store refuses
+    such a row when it is written, so a row that cannot be read is one that
+    came from somewhere else.
+    """
+    day = _parse_date(row.get(spec.date_field))
+    if day is None:
+        return False
+    if start is not None and day < start:
+        return False
+    if end is not None and day > end:
+        return False
+    return True
 
 
 def _read_symbols(path: Path) -> dict[str, str]:

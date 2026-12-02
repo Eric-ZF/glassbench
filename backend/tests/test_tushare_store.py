@@ -187,6 +187,26 @@ class Merging(StoreTestCase):
 
         self.assertEqual([row["trade_date"] for row in rows], ["20240101", "20240102", "20240103"])
 
+    def test_a_whole_answer_confirms_the_range_it_was_asked_for(self):
+        # The rows of a window are not the window: a trading window has no
+        # rows for the weekend in it. What the store confirms is the range it
+        # asked for and got whole.
+        self.store.merge(CODE, "daily", [_daily("20240105")], covered=("20240101", "20240107"))
+
+        self.assertEqual(self.store.covered(CODE, "daily"), [("20240101", "20240107")])
+
+    def test_an_answer_that_was_cut_short_confirms_nothing(self):
+        self.store.merge(CODE, "daily", [_daily("20240105")], covered=None)
+
+        self.assertEqual(self.store.covered(CODE, "daily"), [],
+                         "an answer that may be short must not be taken for the whole range")
+
+    def test_two_ranges_that_meet_are_one_range(self):
+        self.store.merge(CODE, "daily", [_daily("20240105")], covered=("20240101", "20240107"))
+        self.store.merge(CODE, "daily", [_daily("20240108")], covered=("20240108", "20240114"))
+
+        self.assertEqual(self.store.covered(CODE, "daily"), [("20240101", "20240114")])
+
     def test_the_csv_reads_back(self):
         self.store.merge(CODE, "daily", [_daily("20240102")])
 
@@ -210,6 +230,13 @@ class Merging(StoreTestCase):
         merged = self.store.merge(CODE, "daily", [_daily("20240102")])
 
         self.assertEqual([row["trade_date"] for row in merged], ["20240102"])
+
+    def test_read_can_be_limited_to_a_window(self):
+        self.store.merge(CODE, "daily", [_daily("20240101"), _daily("20240105"), _daily("20240110")])
+
+        rows = self.store.read(CODE, "daily", "20240102", "20240109")
+
+        self.assertEqual([row["trade_date"] for row in rows], ["20240105"])
 
     def test_a_narrower_row_keeps_the_columns_it_does_not_carry(self):
         wide = {
@@ -327,20 +354,22 @@ class Coverage(StoreTestCase):
     """The index: which range a dataset covers, and how many rows it holds."""
 
     def test_covered_grows_with_the_rows(self):
-        self.store.merge(CODE, "daily", [_daily("20240105"), _daily("20240101")])
+        self.store.merge(CODE, "daily", [_daily("20240105"), _daily("20240101")],
+                         covered=("20240101", "20240105"))
 
-        self.assertEqual(self.store.covered(CODE, "daily"), ("20240101", "20240105"))
+        self.assertEqual(self.store.covered(CODE, "daily"), [("20240101", "20240105")])
 
     def test_the_index_file_says_what_the_store_holds(self):
-        self.store.merge(CODE, "daily", [_daily("20240105"), _daily("20240101")])
+        self.store.merge(CODE, "daily", [_daily("20240105"), _daily("20240101")],
+                         covered=("20240101", "20240105"))
 
         index = self.index("daily")
 
-        self.assertEqual(index["covered"], ["20240101", "20240105"])
+        self.assertEqual(index["covered"], [["20240101", "20240105"]])
         self.assertEqual(index["rows"], 2)
 
     def test_nothing_is_covered_before_anything_is_stored(self):
-        self.assertIsNone(self.store.covered(CODE, "daily"))
+        self.assertEqual(self.store.covered(CODE, "daily"), [])
 
     def test_the_index_row_count_follows_the_file(self):
         self.store.merge(CODE, "daily", [_daily("20240101"), _daily("20240102")])
@@ -363,8 +392,8 @@ class Coverage(StoreTestCase):
         with mock.patch.object(tushare_store, "replace_file", refuse_the_csv):
             self.store.merge(CODE, "daily", [_daily("20240102")], name=NAME)
 
-        self.assertIsNone(self.store.covered(CODE, "daily"),
-                          "the index must not cover rows that are not in the file")
+        self.assertEqual(self.store.covered(CODE, "daily"), [],
+                         "the index must not cover rows that are not in the file")
         self.assertEqual(self.store.read(CODE, "daily"), [], "the rows did not land")
 
 
@@ -376,19 +405,22 @@ class Gap(StoreTestCase):
 
     def test_gap_for_a_tail_dataset_keeps_the_tail_of_the_window(self):
         for day in range(1, 11):
-            self.store.merge(CODE, "daily", [_daily(f"202401{day:02d}")])
+            self.store.merge(CODE, "daily", [_daily(f"202401{day:02d}")],
+                             covered=(f"202401{day:02d}", f"202401{day:02d}"))
 
         # daily refreshes its tail: the last five days are fetched again, so a
         # restatement of the newest bars reaches the store.
         self.assertEqual(self.store.gap(CODE, "daily", "20240101", "20240110"), ("20240106", "20240110"))
 
     def test_gap_for_a_tail_dataset_is_the_days_the_store_does_not_have(self):
-        self.store.merge(CODE, "daily", [_daily("20240101"), _daily("20240110")])
+        self.store.merge(CODE, "daily", [_daily("20240101"), _daily("20240110")],
+                         covered=("20240101", "20240110"))
 
         self.assertEqual(self.store.gap(CODE, "daily", "20240101", "20240120"), ("20240111", "20240120"))
 
     def test_gap_for_a_tail_dataset_is_the_whole_window_when_the_history_is_missing(self):
-        self.store.merge(CODE, "daily", [_daily("20240601"), _daily("20240610")])
+        self.store.merge(CODE, "daily", [_daily("20240601"), _daily("20240610")],
+                         covered=("20240601", "20240610"))
 
         # The window reaches back before the store does, so the missing history
         # and the tail are two separate pieces. One request cannot carry both,
@@ -407,12 +439,26 @@ class Gap(StoreTestCase):
 
     def test_gap_keeps_the_spelling_of_the_window(self):
         for day in range(1, 11):
-            self.store.merge(CODE, "daily", [_daily(f"202401{day:02d}")])
+            self.store.merge(CODE, "daily", [_daily(f"202401{day:02d}")],
+                             covered=(f"202401{day:02d}", f"202401{day:02d}"))
 
         self.assertEqual(self.store.gap(CODE, "daily", "2024-01-01", "2024-01-10"), ("2024-01-06", "2024-01-10"))
 
     def test_gap_of_a_window_that_ends_before_it_starts_is_nothing(self):
         self.assertIsNone(self.store.gap(CODE, "daily", "20240110", "20240101"))
+
+    def test_a_window_that_reaches_back_before_the_rows_start_is_still_covered(self):
+        # The rows of a trading window start after the window does: there is no
+        # bar for the weekend. The store must not read that as a gap, or every
+        # run asks for the whole window again and nothing is ever saved.
+        self.store.merge(CODE, "daily", [_daily("20240108")], covered=("20240105", "20240112"))
+
+        self.assertEqual(self.store.gap(CODE, "daily", "20240105", "20240112"), ("20240108", "20240112"))
+
+    def test_a_covered_window_is_not_asked_for_again(self):
+        self.store.merge(CODE, "daily", [_daily("20240108")], covered=("20240101", "20240131"))
+
+        self.assertEqual(self.store.gap(CODE, "daily", "20240101", "20240131"), ("20240127", "20240131"))
 
 
 class Concurrency(StoreTestCase):

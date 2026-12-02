@@ -112,9 +112,10 @@ SPECS: dict[str, DatasetSpec] = {...}   # 见下表
 class TushareStore:
     def __init__(self, root: Path | None = None) -> None
     def dataset_dir(self, ts_code: str, name: str | None = None) -> Path
-    def covered(self, ts_code: str, dataset: str) -> tuple[str, str] | None
-    def read(self, ts_code: str, dataset: str) -> list[dict]
-    def merge(self, ts_code: str, dataset: str, rows: list[dict], name: str | None = None) -> list[dict]
+    def covered(self, ts_code: str, dataset: str) -> list[tuple[str, str]]
+    def read(self, ts_code: str, dataset: str, start: str | None = None, end: str | None = None) -> list[dict]
+    def merge(self, ts_code: str, dataset: str, rows: list[dict], name: str | None = None,
+              covered: tuple[str, str] | None = None) -> list[dict]
     def gap(self, ts_code: str, dataset: str, start: str, end: str) -> tuple[str, str] | None
 ```
 
@@ -135,10 +136,13 @@ class TushareStore:
 - **查找以代码为准**：`<CODE>_<NAME>` 里的名字只作展示；改名后不得产生第二个目录（用一个 `symbols.json` 记 code → 目录名）
 - CSV 人类可读：表头是字段名，行按 date_field 升序
 - `merge()` 按 `key` 去重（**同键新行叠在旧行上**：新行带的字段取新值，新行没带的字段保留旧值），并更新索引里的覆盖区间
+- **覆盖区间记的是"问过并拿到完整回答的区间"**（`merge(..., covered=(start, end))`），
+  **不是"行跨到的区间"**：交易日窗口里没有周末的行，按行跨度记账会让下一轮以为历史不全，
+  每次重拉整个窗口，累积存储白做。**截断的回答不确认任何区间**（`covered=None`）——它可能丢了行
 - `gap(start, end)`：返回本地覆盖区间**与请求窗口的差集**——`refresh="tail"` 时还要额外把窗口最后 `tail_days` 天算作缺口；`refresh="always"` 时返回整个窗口
 - 并发：写入用 `backend/deskapp/files.py` 的 `locked` 锁住该数据集文件；写入是"读-合并-原子替换"（写临时文件后 `os.replace`）
-- 索引文件 `{"covered": ["20240101", "20251231"], "rows": 244, "types": {"close": "float"}, "nullable": ["vol"]}`
-  （`types` 记每个字段的类型，`nullable` 记在有些行里没有的字段——没有类型表，数字读回来就是字符串）
+- 索引文件 `{"covered": [["20240101", "20251231"]], "rows": 244, "types": {"close": "float"}, "nullable": ["vol"]}`
+  （`covered` 是**已确认的区间列表**；`types` 记每个字段的类型，`nullable` 记在有些行里没有的字段——没有类型表，数字读回来就是字符串）
 
 - [ ] **Step 1: 写失败的测试**（新建 `backend/tests/test_tushare_store.py`）
   覆盖：按 code 找目录、改名不产生第二个目录、merge 按 key 去重、覆盖区间更新、gap 在 tail 与 always 两种策略下的差异、两个线程并发 merge 不丢行、CSV 可读回
@@ -154,22 +158,32 @@ git commit -m "Tushare store: accumulate a ticker's data in one place, keyed by 
 
 ---
 
-### Task 2: 客户端下线参数键缓存
+### Task 2: 客户端下线参数键缓存 + 存储接线
 
 **Files:**
 - Modify: `backend/deskapp/tushare_client.py`
-- Modify: `backend/deskapp/tushare_vendor.py`（把 store 接进去）
+- Modify: `backend/deskapp/tushare_store.py`（只加 `name_of`）
+- Modify: `backend/deskapp/tushare_news.py`（头条走存储，配额最紧的那个）
 - Test: `backend/tests/test_tushare.py`
 
 **Interfaces:**
 - `TushareClient.__init__` 不再自带磁盘缓存（参数键缓存下线），`call()` 直接打网络
-- 新增 `TushareClient.call_stored(api_name, params, spec, ts_code, name, fields)`：读本地 → 算缺口 → 只请求缺口 → 合并写回 → 返回合并后的行
-- 现有 `call()` 的**行为**（错误映射、限流、`fields` 透传、缺列报错）**必须不变**
+- 新增 `TushareClient.call_stored(api_name, params, spec, ts_code, fields) -> (行, cap)`：
+  读本地 → 算缺口 → 只请求缺口 → 合并写回 → 返回窗口内的行
+  - 窗口 = `params["start_date"]`/`params["end_date"]`
+  - **回答完整（cap is None）→ `merge(..., covered=缺口那一段)`；回答截断 → `covered=None`**
+    （截断的回答不确认任何区间 → 那一段继续被问）
+  - `covered` 记的是**这次实际取的那一段**，不是整个窗口
+- 新增 `TushareStore.name_of(ts_code) -> str | None`：目录名里的股票中文名
+- 现有 `call()` / `call_capped()` 的**行为**（错误映射、限流、`fields` 透传、缺列报错、拆窗）**必须不变**
 
 **要求：**
 - `state/tushare_data_cache/` 里的旧文件删掉
 - 限流与错误映射一字不改（Task 3 的评审逐条验证过）
 - `call_stored` 的缺口计算委托给 store 的 `gap()`，**客户端不知道去重键是什么**（那是数据集的知识，在 `SPECS` 里）
+- **股票中文名**：取一次 `stock_basic`（`fields="ts_code,name"`，实测可用），
+  写进目录名；取失败**不许拖垮 run**（warning + 目录退化成 `<CODE>`）；空代码不取名字
+- 头条（`major_news`）改走 `call_stored`——配额 40 次/天，参数键缓存下线后没人接手就会烧穿
 
 - [ ] **Step 1: 写失败的测试**
 - [ ] **Step 2: 运行确认失败**
