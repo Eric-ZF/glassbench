@@ -19,7 +19,7 @@
 Glassbench connects finance agent systems to one platform, runs them on the same stock and date, and records what their agents read, argued and decided, so you can compare them and judge the method yourself instead of trusting a rating. It runs the official [TradingAgents](https://github.com/TauricResearch/TradingAgents) (v0.6.0), [AI Hedge Fund](https://github.com/virattt/ai-hedge-fund) (v2.5.0) and [Vibe-Trading](https://github.com/HKUDS/Vibe-Trading) (v0.1.18) engines unmodified, each through one adapter, and your own system plugs in the same way.
 
 - **Front end, live and replay.** One card per agent, grouped by stage, with what it is reading, writing and concluding; open a card for every LLM call, every tool call with its result and the reasoning stream. A stage strip and a timeline show who ran when. An AI Hedge Fund run gets one lane per investor agent and the earnings drift model, then the blend, the risk limits and the simulated fill. Every run replays step by step.
-- **One database of every run.** Framework and version, provider and models, ticker, date, analysts, rating, entry, stop, target, horizon, tokens, tool calls, cost and flags, in SQLite. Filter on any of them, facet by model or variant, search the full text of every report and reasoning trace, export to CSV. This repository ships the author's database: [117 runs](#the-runs-database) on 15 tickers, 101 from TradingAgents, 12 from AI Hedge Fund and 4 from Vibe-Trading.
+- **One database of every run.** Framework and version, provider and models, ticker, date, analysts, rating, entry, stop, target, horizon, tokens, tool calls, cost and flags, in SQLite. Filter on any of them, facet by model or variant, search the full text of every report and reasoning trace, export to CSV. This repository ships the author's [117 runs](#the-runs-database) on 15 tickers, 101 from TradingAgents, 12 from AI Hedge Fund and 4 from Vibe-Trading.
 - **Benchmark models and frameworks.** Pick the provider and type any model id; DeepSeek is the default, and OpenAI, Anthropic, Google, xAI, Qwen, GLM, MiniMax, Mistral, Kimi, Groq, OpenRouter and a local Ollama are one key away. Each run records the model asked for and the model actually served, so two models, or two frameworks, on the same stock and date sit side by side with their cost. Named variants change how the agents are fed (prompt wording, SEC EDGAR statements as filed, point-in-time valuation) without touching the engine ([the valuation matched pair](docs/evaluation-valuation-pair.md)).
 - **Backtesting.** Weekly grids of runs with a budget cap, next-open fills and trading costs, against buy-and-hold, a moving-average rule and a shuffled-rating placebo ([the method](docs/backtest-method.md)).
 - **Broker connection.** `trade.py` turns a finished run into one bracket order on an Interactive Brokers paper account, the trader's stop and the portfolio manager's target attached, and links the order back to the run.
@@ -137,7 +137,7 @@ python -m deskapp run NVDA --analysts market,news,fundamentals
 
 ## The runs database
 
-`data/desk.db` is SQLite, and this repository ships the author's own database as a courtesy: 117 runs on 15 tickers (NVDA, AAPL, MSFT, INTC, PFE, JPM, KO, MCD, O, T, TSLA, XOM, AMZN, GOOGL, META), September and October 2026.
+`data/desk.db` is SQLite, and it is **runtime state**: the schema lives in `backend/deskapp/store.py` and the file is created on first run, so the database is not shipped and the runs you add locally never reach Git. What this repository ships as a courtesy is the readable record of the author's 117 runs on 15 tickers (NVDA, AAPL, MSFT, INTC, PFE, JPM, KO, MCD, O, T, TSLA, XOM, AMZN, GOOGL, META), September and October 2026 — their analyst reports, debates and final decisions, under `data/runs/`.
 
 - **TradingAgents, 88 runs** on 0.4.0, 0.5.0, 0.5.1 and 0.6.0, with DeepSeek V4 Flash as the quick model and V4 Pro as the deep model. They include the two Microsoft runs from the video that disagree on the same day, the NVIDIA run that became a paper order, a weekly backtest pilot, matched pairs of variants, and a batch of twin runs on eight stocks (25 September 2026) in which seven runs failed when the DeepSeek balance ran out; they stay in the database as failed. Each run's reports, tool outputs and final state are under `data/runs/<run_id>/`.
 - **TradingAgents on local models, 13 runs** on 0.6.0, 28 October 2026, served by llama.cpp on one desktop at no API cost, memory off: 8 on Qwen3.6-35B-A3B (NVIDIA, Apple, Microsoft, Amazon, Alphabet, Meta, Tesla, JPMorgan), 3 on Qwen3-30B-A3B-Instruct-2507 and 2 on the dense Qwen3.8-27B. A run took about 10 minutes on the two mixture-of-experts models and about 50 on the dense one. Setup and speed are in [results/local-models](results/local-models/).
@@ -154,11 +154,11 @@ SELECT ticker, rating, COUNT(*) FROM runs WHERE status = 'finished' GROUP BY 1, 
 SELECT run_id, agent, snippet(event_text, 4, '[', ']', '...', 12) FROM event_text WHERE event_text MATCH 'valuation' LIMIT 20;
 ```
 
-The Runs and Database pages export any filtered view to CSV. Every finished run stays in the database, by design: the disagreements are the point.
+The Runs and Database pages export any filtered view to CSV. Every finished run stays in the database, by design: the disagreements are the point. The database is local — the schema is in `backend/deskapp/store.py`, the file appears on first run, and the runs you add are yours alone.
 
 | Where | What |
 |---|---|
-| `data/desk.db` | the runs table, every event, and a full-text index of the logs |
+| `data/desk.db` | the runs table, every event, and a full-text index of the logs. Created on first run, not tracked by Git |
 | `data/runs/<run_id>/reports/` | analyst reports, both debates, trader proposal, risk debate, final decision |
 | `data/runs/<run_id>/tool_outputs/` | the full output of every tool call the agents made |
 | `data/runs/<run_id>/state.json` | the final state of the graph |

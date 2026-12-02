@@ -12,6 +12,9 @@ data/prices/
 data/settings.json
 data/trade.log
 data/trade_status.json
+# The runs database is runtime state: its schema lives in backend/deskapp/store.py and the file is
+# created on first run. The run reports under data/runs/ stay tracked — they are the readable record.
+data/desk.db
 data/desk.db-wal
 data/desk.db-shm
 data/runs/*/events.jsonl
