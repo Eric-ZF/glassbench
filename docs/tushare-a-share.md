@@ -182,42 +182,43 @@ wins, as it does on the New-run path.
 
 This is the part to read before you quote a figure out of an A-share run.
 
-### 4.1 The statements hold the *corrected* version of a report, not the version as published
+### 4.1 The statements hold the version that had been announced by the as-of date
 
-Every `income` row the probe sampled carried `update_flag = "1"`: Tushare holds the
-**corrected** figure. (`balancesheet` and `cashflow` expose the same field, but the
-probe did not print its value there.) Tushare keeps no version history — there is no
-"as published" snapshot to query, so the figures exactly as they were first announced
-are **not recoverable**.
+A report is announced once and may be **announced again**: a company restates a
+figure and the vendor publishes a second version under a new announcement date. The
+two versions are different numbers, and only one of them was knowable on any given
+day.
 
-A statement figure in an A-share run therefore means: *the value Tushare holds today
-for that report period*. It does not mean *the value that was on the table on the run
-date*.
+The desk keeps **both**. The local store holds one row per *(report period,
+announcement date)*, so a restatement adds a row rather than replacing one, and a run
+asks for **the version that had been announced by its date** — of the versions the
+store holds, the one with the largest announcement date that is not after the as-of
+date.
 
-The desk does not surface the correction flag: the vendor asks for `ann_date` and the
-line items, not `update_flag`. The caveat is printed in the two header lines
-instead, and those are the lines to look for when reviewing an old run:
+What that buys: a run dated 2025-11-01 reads the figures as they were published on
+2025-10-30, not the ones a restatement on 2025-11-26 put in their place. Reading the
+later version would be reading the future.
 
-- the statement table's header — *"at the values Tushare holds for those reports, which
-  may have been corrected since they were first published"*;
-- the fundamentals block's — *"The reported figures are the values Tushare holds for
-  that report; the interface does not report whether a figure was later corrected."*
+**What it costs, stated plainly.** The store can only serve the version it holds. If a
+report period was restated **before this machine ever fetched it**, the store holds
+only the corrected version, whose announcement date is after the as-of date — so that
+period has **no row** in an earlier run's table. The desk does not fall back to the
+corrected version: that number was not knowable on the run's date, and serving it
+would be exactly the mistake this rule exists to prevent. A report period can
+therefore be missing from a historical run's table and present in a later one's.
 
-The statement header says "may have been corrected" rather than "is the corrected
-version": the flag was sampled on `income` alone, so the desk knows the corrected
-version is what `income` serves and does not know it for the other two statements.
+The desk does not ask the vendor for the pre-correction version: the probe measured
+that interface, and it is empty for six of the seven tickers, and where it answered,
+the numbers were identical to the corrected ones. The versions coexist because the
+store accumulates them over time, not because the vendor serves the history.
 
-`fina_indicator` — the interface behind the reported fundamentals (ROE, margins,
-EPS, book value per share) — has **no `update_flag` at all**. It cannot tell you that
-a figure was later corrected, so the fundamental ratios carry no correction signal
-either.
-
-### 4.2 The announcement date is the vintage of the announcement, not of the figure
+### 4.2 The announcement date is the vintage of the figure
 
 Every statement row the desk prints carries its announcement date (`ann_date`), and
 the fundamentals block prints `(announced YYYY-MM-DD)` beside every reported figure.
-That date answers one question: *when did this report become knowable?* It does not
-certify that the number behind it is the number that was published on that day.
+That date is the day **the version in that row was published** — it is the vintage of
+the figure, not only of the announcement. The numbers in a row are the numbers that
+were published on that day; a later restatement is a different row with a later date.
 
 On every row the probe saw, the two announcement dates coincided (`ann_date ==
 f_ann_date`); which of the two is earlier was never established. The desk prints
@@ -226,7 +227,10 @@ vendor sends — so the date in a run is the one the vendor asked Tushare for.
 
 A report announced **after** the as-of date is invisible: rows are filtered on
 `ann_date <= as-of`, so a quarter that was not yet filed cannot leak into a past
-run. The filter is on the date, not on the content.
+run. The filter is on the date, not on the content — and for the reported
+fundamentals (`fina_indicator`), whose interface bounds its window by the *report
+period* rather than the announcement date, that filter is the only thing standing
+between a past run and a figure that was published later.
 
 ### 4.3 A Tushare quarter is year-to-date, not a quarter
 
@@ -241,15 +245,18 @@ cover (`2024-03-31 (3 months)`, `2024-06-30 (6 months)`) and the balance sheet p
 `(as of period end)`, so a quarter is never silently read as a US quarter and a balance
 is never read as a flow.
 
-### 4.4 The two markets are not on the same vintage
+### 4.4 The two markets are now on the same vintage
 
 The US path serves statements **as they were filed with the SEC** (the engine's
-`sec_edgar` vendor) — that is point-in-time exact. The A-share path cannot be: the
-vendor exposes only the current version of a report.
+`sec_edgar` vendor). The A-share path serves the version that had been **announced**
+by the run's date (§4.1), which is the same thing on the other side of the Pacific:
+what a reader could have known on that day.
 
-**A run that compares the two markets is comparing them on different data vintages.**
-Say so in the write-up, and do not read a difference between an A-share margin and a
-US margin as a difference in the businesses.
+**A run that compares the two markets is therefore comparing them on the same
+vintage** — each market's own disclosure practice decides what that vintage looks
+like. What still differs is the disclosure itself: A-share interim figures are
+year-to-date cumulative (§4.3) where a US 10-Q covers three months, and the two
+markets publish on different calendars.
 
 ### 4.5 The units behind the numbers
 
@@ -334,7 +341,7 @@ run can say.
 | **China macro data** | FRED and Polymarket are not routed to Tushare | US macro series and market-implied odds; no Chinese macro |
 | **Hong Kong stocks** | Tushare spells its Hong Kong codes with five digits, zero-padded (`00700.HK`), where the Yahoo path uses four (`0700.HK`); a wrong code comes back as **no rows**, not as an error | the Hong Kong market is **not available on this path**: only `.SH`, `.SZ` and `.SS` tickers take it (§3), so a `.HK` ticker runs the Yahoo path, and it needs Yahoo's four-digit spelling |
 
-### 6.1 The row caps, the call quotas and the disk cache
+### 6.1 The row caps, the call quotas and the local store
 
 **The headline feed is market-wide.** `major_news` carries no ticker, so its headlines
 are about the market and not about an instrument: they are served by the **global**
@@ -353,7 +360,7 @@ calls. The caps are:
 | `major_news` | 800 | **measured** — a 2-day, a 6-day, a 9-day, a 40-day and an 11-month window all came back at exactly 800 |
 | `report_rc` | 3000 | the documentation's 单次最大3000条; **5000** was measured on this account, so the desk splits at the smaller number |
 | `daily`, `adj_factor`, `daily_basic` | 6000 | the documentation (the field map's §1.2 table); the desk's own windows are far narrower, so this cap is a safety net |
-| `income`, `balancesheet`, `cashflow` | 100 | the documentation; the statements are asked for one report period at a time, so they never come near it |
+| `income`, `balancesheet`, `cashflow` | 100 | the documentation; the statements are asked for one announcement window at a time, which brings back about two dozen rows, so they never come near it |
 | `anns_d` | 2000 | the documentation; the desk cannot read this interface at all (no permission) |
 
 The headline feed keeps the **newest** rows, so widening the window does not recover
@@ -405,14 +412,20 @@ headline feed (its own 20 calls a minute). Each vendor module holds **one** clie
 the spacing survives from one call to the next — a client built per call would pace
 nothing.
 
-**The disk cache.** The client can keep the answers it fetches on disk, and the global
-news path is the one that does: it uses the desk's own cache directory under the
-engine's state directory (`state/tushare_data_cache`). One window is therefore
-fetched **once**: the rest of the day's runs read the headlines from disk instead of
-spending a call. The cache has **no expiry**, so a window that ends today serves
-the morning's headlines for the rest of the day — acceptable for a market-wide
-headline feed, and the reason the research-report feed is not cached: a report
-published during the day must still be in a later run's answer.
+**The local store.** The desk keeps what it has fetched, per ticker, under the
+engine's state directory (`state/tushare_store/<code>_<name>/`), one file per dataset
+plus a small index beside it. What it holds is the **raw** answer: the raw daily bars
+and the raw adjustment factors, never an adjusted price (§5). The store is also what
+makes the as-of rule in §4.1 possible — it is where the two versions of a restated
+report live side by side.
+
+What the store saves is **calls**: a window it already holds is not fetched again,
+only the part it does not hold. Two things are always fetched again — the newest days
+of a window, so that a restatement of them reaches the store, and the whole of a
+statement window, because a statement may have been restated. The headline feed is
+the exception: it keeps no tail, so the same window is read from the store without a
+call, and a short answer keeps the range it was asked for — the feed keeps only its
+newest rows, so the headlines it dropped can never be fetched again.
 
 ---
 
@@ -465,12 +478,12 @@ not-configured error, check §2 first.
 
 **The caveats that apply to every A-share run:**
 
-1. The statement figures are the **current values** of those report periods — the ones
-   Tushare holds today, which may have been corrected since they were first published
-   — not the versions as published (§4.1). The reported indicator ratios carry no
-   correction signal at all (§4.1).
-2. The announcement date on each figure is the vintage of the **announcement** only
-   (§4.2).
+1. The statement figures are the versions that had been **announced by the run's date**
+   (§4.1) — so they are what was knowable then, with one honest exception: a report
+   period that was restated before this machine first fetched it has **no row** in an
+   earlier run's table, because the desk will not serve a corrected version to a date
+   that predates the correction.
+2. The announcement date on each figure is the **vintage of the figure** (§4.2).
 3. The income and cash-flow figures are **year-to-date cumulative**; the balance
    sheet's are balances at the period end (§4.3).
 4. The prices are on the **as-of adjustment basis**, and a factor published after the
@@ -479,9 +492,11 @@ not-configured error, check §2 first.
 5. The news feed has **no announcements and no report bodies**; the ticker feed carries
    the broker research reports and the global feed the market-wide headlines (§6).
 6. The social sentiment and insider-transaction inputs are **empty** (§6).
-7. It is **not comparable with a US run** on the same footing (§4.4).
-8. The global headlines may be **a day old**: the disk cache has no expiry, so a
-   window that ends today keeps serving the morning's headlines (§6.1).
+7. It is **comparable with a US run** on the same vintage, but not on the same
+   disclosure: A-share interim figures are year-to-date cumulative where a US 10-Q
+   covers three months (§4.3, §4.4).
+8. The global headlines may be **a day old**: the store keeps the window it already
+   has, so a window that ends today keeps serving the morning's headlines (§6.1).
 9. The global headlines may be **a short answer**: when the feed comes back at its
    800-row cap the answer says that some headlines in the window may be missing,
    because the feed does not say how many it dropped — and, for this feed, that it
@@ -513,3 +528,11 @@ frontend changed.
 - [`tushare-probe/`](tushare-probe/) — the raw probe output behind it.
 - `backend/tools/tushare_probe.py` — the probe script. It is read-only, it takes the
   token from the environment and never prints it.
+- `backend/tools/tushare_probe_macro.py` — what the Chinese macro interfaces
+  answer, and which of them this account cannot read (`docs/tushare-probe/probe8-output.txt`).
+- `backend/tools/tushare_probe_store.py` — the local store against the real API: what
+  it holds, what comes back out of it, and what a second call for the same window asks
+  the vendor for.
+- `backend/tools/tushare_probe_statements.py` — what a statement window by
+  announcement date answers, and whether a report period ever carries two announcement
+  dates.
