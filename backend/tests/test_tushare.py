@@ -1007,6 +1007,14 @@ class _FakeMarket:
             return [dict(row) for row in self.factors]
         raise AssertionError(f"the market vendor asked for an unexpected interface: {api_name}")
 
+    def call_stored(self, api_name, params, spec, ts_code="", fields=""):
+        """The rows, as the client answers them from the store.
+
+        The fake stands in for the whole client, so the store is not here:
+        the rows it was given are the rows the window holds.
+        """
+        return self.call(api_name, params, fields), None
+
 
 def _bar(trade_date, close, vol=1000.0):
     """One daily bar, shaped like Tushare's: prices in yuan, volume in lots."""
@@ -1047,6 +1055,27 @@ def _weekday_bars(last_day, count, close=100.0, vol=1000.0):
 def _weekday_factors(last_day, count, factor=1.0):
     """The adjustment factors for the same weekdays."""
     return [_factor(day.strftime("%Y%m%d"), factor) for day in _weekdays(last_day, count)]
+
+
+def _market_transport(bars=(), factors=(), name="贵州茅台"):
+    """A transport that answers a window with the bars and factors that fall in it.
+
+    The rows are filtered by the window the client asks for, so a request for
+    the gap is answered with the gap's rows and not with the whole window.
+    """
+    calls = []
+
+    def post(api_name, params, fields=""):
+        calls.append((api_name, dict(params), fields))
+        if api_name == "stock_basic":
+            return _payload(["ts_code", "name"], [[params.get("ts_code"), name]])
+        rows = bars if api_name == "daily" else factors
+        asked = [name for name in fields.split(",") if name]
+        window = [row for row in rows
+                  if params["start_date"] <= row["trade_date"] <= params["end_date"]]
+        return _payload(asked, [[row.get(name) for name in asked] for row in window])
+
+    return post, calls
 
 
 def _table(text):
@@ -1210,6 +1239,103 @@ class TushareMarket(unittest.TestCase):
         with self.assertRaises(NoMarketDataError) as caught:
             self._stock(fake, start="2024-05-20", end="2024-06-10")
         self.assertIn("stale", str(caught.exception))
+
+
+class TushareMarketStore(unittest.TestCase):
+    """The market vendor reads the bars the store holds and fetches only the gap."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = tushare_store.TushareStore(root=self.root)
+        patcher = mock.patch.object(tushare_client, "_store", return_value=self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _client(self, bars=(), factors=()):
+        """A client whose transport answers the windows it is asked for."""
+        post, calls = _market_transport(bars, factors)
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        return client, calls
+
+    def _stock(self, client, symbol="600519.SH", start="2024-06-03", end="2024-06-10"):
+        """The rendered stock table, with the real client standing in for the network."""
+        with mock.patch.object(tushare_market, "_client", return_value=client):
+            return tushare_market.get_tushare_stock(symbol, start, end)
+
+    def test_the_second_run_asks_only_for_the_gap(self):
+        """A window the store holds is not fetched again: only its newest days are.
+
+        The number of calls must not grow with the width of the window: a run
+        that asks for a year of bars and a run that asks for a week of them
+        must cost the same the second time.
+        """
+        bars = _weekday_bars(date(2024, 6, 10), 8)
+        factors = _weekday_factors(date(2024, 6, 10), 8)
+        client, calls = self._client(bars, factors)
+
+        first = self._stock(client)
+        second = self._stock(client)
+
+        self.assertEqual(first, second)
+        asked = [params for name, params, _ in calls if name == "daily"]
+        self.assertEqual(len(asked), 2, "one call per window")
+        self.assertEqual((asked[0]["start_date"], asked[0]["end_date"]),
+                         ("20240603", "20240610"), "the whole window the first time")
+        self.assertEqual((asked[1]["start_date"], asked[1]["end_date"]),
+                         ("20240606", "20240610"), "the tail of it the second time")
+        asked_factors = [params for name, params, _ in calls if name == "adj_factor"]
+        self.assertEqual(len(asked_factors), 2, "one call per window")
+        self.assertEqual((asked_factors[1]["start_date"], asked_factors[1]["end_date"]),
+                         ("20240606", "20240610"), "the factors are asked for the gap too")
+
+    def test_the_store_holds_the_raw_price_and_not_the_adjusted_one(self):
+        """The store holds what the vendor sent: the adjusted price is worked out per run.
+
+        The adjustment depends on the factor in force on the as-of date, and
+        that factor changes with every dividend: storing the adjusted price
+        would put today's factor into yesterday's price and rewrite the
+        history under the analyst.
+        """
+        bars = [_bar("20240603", 100.0), _bar("20240610", 80.0)]
+        factors = [_factor("20240603", 1.0), _factor("20240610", 1.25)]
+        client, calls = self._client(bars, factors)
+
+        table = _table(self._stock(client))
+
+        # The table is on the as-of basis: the earlier bar is scaled down.
+        self.assertEqual(table["2024-06-03"]["Close"], "80.0")
+        # The store holds the price the vendor sent.
+        stored = self.store.read("600519.SH", "daily")
+        self.assertEqual([row["trade_date"] for row in stored], ["20240603", "20240610"])
+        self.assertEqual(stored[0]["close"], 100.0, "the raw price is what is stored")
+        self.assertEqual(stored[1]["close"], 80.0)
+        stored_factors = self.store.read("600519.SH", "adj_factor")
+        self.assertEqual([row["adj_factor"] for row in stored_factors], [1.0, 1.25],
+                         "the raw factors are what is stored: the scale is worked out per run")
+
+    def test_a_row_after_the_as_of_date_is_not_in_the_table_but_is_kept(self):
+        """The store accumulates what was fetched; the answer is the window's rows.
+
+        The store holds rows from after the as-of date -- an earlier run
+        fetched them, or another one did -- and they must not reach the
+        table: a price the analyst could not have seen on the run date is not
+        in the answer. They stay in the store, though: they are the history.
+        """
+        self.store.merge("600519.SH", "daily", [_bar("20240620", 60.0)])
+        bars = [_bar("20240603", 100.0), _bar("20240610", 80.0)]
+        factors = [_factor("20240603", 1.0), _factor("20240610", 1.25)]
+        client, calls = self._client(bars, factors)
+
+        text = self._stock(client)
+
+        self.assertNotIn("2024-06-20", text, "the row after the as-of date is not in the table")
+        self.assertIn("2024-06-10", text)
+        stored = [row["trade_date"] for row in self.store.read("600519.SH", "daily")]
+        self.assertIn("20240620", stored, "the row is kept: it is the history")
+        self.assertIn("20240610", stored, "and the window's rows are stored too")
 
 
 def _yahoo_frame():

@@ -30,6 +30,7 @@ from tradingagents.dataflows.errors import NoMarketDataError, VendorUnavailableE
 
 from .tushare_client import TushareClient, clamp_as_of
 from .tushare_indicators import INDICATOR_DESCRIPTIONS
+from .tushare_store import SPECS
 from .tushare_symbols import tushare_symbol
 
 # A vendor's latest bar this many calendar days before the as-of date is stale.
@@ -162,15 +163,23 @@ def _client() -> TushareClient:
 
 
 def _fetch_window(ts_code: str, start: date, end: date) -> tuple[list[dict], list[dict]]:
-    """The daily bars and the adjustment factors for one window."""
+    """The daily bars and the adjustment factors for one window.
+
+    The bars go through the store: what it already holds is not fetched
+    again, and only the gap is asked of the vendor. What is stored is what
+    the vendor sent -- the raw bars and the raw adjustment factors -- because
+    the adjusted price depends on the as-of date and is worked out per run.
+    """
     client = _client()
     params = {
         "ts_code": ts_code,
         "start_date": start.strftime("%Y%m%d"),
         "end_date": end.strftime("%Y%m%d"),
     }
-    daily = client.call("daily", dict(params), fields=DAILY_FIELDS)
-    factors = client.call("adj_factor", dict(params), fields=ADJ_FACTOR_FIELDS)
+    daily, _ = client.call_stored("daily", dict(params), SPECS["daily"], ts_code,
+                                  fields=DAILY_FIELDS)
+    factors, _ = client.call_stored("adj_factor", dict(params), SPECS["adj_factor"],
+                                    ts_code, fields=ADJ_FACTOR_FIELDS)
     return daily, factors
 
 
