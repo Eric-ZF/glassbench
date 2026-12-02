@@ -62,8 +62,7 @@ from tradingagents.dataflows.files import locked, replace_file
 from .settings import ENGINE_STATE_DIR
 
 # Where the store keeps its data: a directory under the engine's state
-# directory, beside the other caches (see TUSHARE_CACHE_DIR in
-# tushare_client.py).
+# directory, beside the other caches the desk keeps there.
 STORE_ROOT = ENGINE_STATE_DIR / "tushare_store"
 
 # The directory for the data that belongs to no ticker: the market-wide
@@ -157,6 +156,22 @@ class TushareStore:
         return self._root / self._resolve(code, name)
 
     # --- what the store holds ------------------------------------------------
+    def name_of(self, ts_code: str) -> str | None:
+        """The name in the directory a ticker's data is in, or None when it has none.
+
+        The name is there for the reader's benefit only: it is what the
+        directory is called after the code. A ticker that was never written,
+        or whose directory is the code alone, has no name to give.
+        """
+        code = _code(ts_code)
+        if not code:
+            return None
+        directory = self._resolve(code, None)
+        prefix = f"{_safe(code)}_"
+        if not directory.startswith(prefix):
+            return None
+        return directory[len(prefix):] or None
+
     def covered(self, ts_code: str, dataset: str) -> list[tuple[str, str]]:
         """The ranges the dataset holds in full.
 

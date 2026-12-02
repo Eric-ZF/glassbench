@@ -29,11 +29,12 @@ and the research-report library that carries the abstracts (``research_report``)
 need separately paid permissions, so this vendor never asks for them.
 
 The headline feed is the one with the tight quota (40 calls a day, 30 an hour,
-20 a minute on this account), so the global feed reads and writes the desk's
-disk cache: one window is fetched once and the rest of the day's runs read it
-from disk. The research-report feed is not cached -- a report published during
-the day must still be in a later run's answer, and that feed's quota is not
-the tight one.
+20 a minute on this account), so the global feed goes through the desk's local
+store: a window is fetched once, and the rest of the day's runs read it from
+the store and ask the vendor only for the newest days of it. The
+research-report feed is not on the store yet -- a report published during the
+day must still be in a later run's answer, and that feed's quota is not the
+tight one.
 
 **A window that comes back at the feed's row cap is served with a note, not
 refused.** The feed does not say how many rows it dropped, so the answer says
@@ -52,7 +53,8 @@ from datetime import date, datetime, timedelta
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.errors import NoMarketDataError, VendorUnavailableError
 
-from .tushare_client import ROW_CAPS, TUSHARE_CACHE_DIR, TushareClient, clamp_as_of
+from .tushare_client import ROW_CAPS, TushareClient, clamp_as_of
+from .tushare_store import SPECS
 from .tushare_symbols import tushare_symbol
 
 # The columns this vendor reads. Asking for them pins the answer's shape: the
@@ -82,11 +84,10 @@ DEFAULT_NEWS_LIMIT = 20
 DEFAULT_GLOBAL_LOOKBACK_DAYS = 7
 DEFAULT_GLOBAL_LIMIT = 10
 
-# The clients this module uses, created on first use (see _client and
-# _cached_client). One client each, not one per call: the client paces the
-# calls against the account's limit, and a client built per call paces nothing.
+# The client this module uses, created on first use (see _client). One client,
+# not one per call: the client paces the calls against the account's limit, and
+# a client built per call paces nothing.
 _CLIENT: TushareClient | None = None
-_CACHED_CLIENT: TushareClient | None = None
 
 
 def get_tushare_news(symbol: str, start_date: str, end_date: str) -> str:
@@ -128,10 +129,10 @@ def get_tushare_global_news(
     ``look_back_days``; both the window and the number of headlines come from
     the engine's configuration when the caller does not give them.
 
-    The headlines come from the disk cache: the interface allows 40 calls a
+    The headlines come from the local store: the interface allows 40 calls a
     day, 30 an hour and 20 a minute on this account, and the news analyst
     asks for the global news several times a run, so one window is fetched
-    once and the rest of the day's runs read it from disk.
+    once and the rest of the day's runs read it from the store.
 
     A window that comes back at the feed's cap is answered with the headlines
     the feed kept and a note that says the window may hold more.
@@ -143,7 +144,7 @@ def get_tushare_global_news(
         limit = config.get("global_news_article_limit", DEFAULT_GLOBAL_LIMIT)
     as_of = _parse_date(clamp_as_of(as_of_date))
     start = as_of - timedelta(days=look_back_days)
-    rows, cap = _headlines(_cached_client(), start, as_of)
+    rows, cap = _headlines(_client(), start, as_of)
     if not rows:
         # What was checked is the market-wide headline feed: an empty answer says
         # the feed had no headline for that window, not that the market was quiet.
@@ -160,7 +161,7 @@ def get_tushare_global_news(
 
 
 def _client() -> TushareClient:
-    """The client the research reports go through.
+    """The client the research reports and the market headlines go through.
 
     One client for the module, not one per call: the client paces the calls
     against the account's limit, and a client built per call paces nothing.
@@ -168,25 +169,13 @@ def _client() -> TushareClient:
     environment when it makes the request, so a client built before the desk
     loaded the token is not stuck without one.
 
-    The research-report feed is not cached: a report published during the day
-    must still be in a later run's answer.
+    The research-report feed is not on the store yet: a report published
+    during the day must still be in a later run's answer.
     """
     global _CLIENT
     if _CLIENT is None:
         _CLIENT = TushareClient()
     return _CLIENT
-
-
-def _cached_client() -> TushareClient:
-    """The client the market headlines go through: its answers are kept on disk.
-
-    The headline feed's quota is the tight one, and a window it has already
-    answered does not have to be asked for again.
-    """
-    global _CACHED_CLIENT
-    if _CACHED_CLIENT is None:
-        _CACHED_CLIENT = TushareClient(cache_dir=TUSHARE_CACHE_DIR)
-    return _CACHED_CLIENT
 
 
 def _research_reports(
@@ -218,19 +207,22 @@ def _headlines(client: TushareClient, start: date, as_of: date) -> tuple[list[di
     """The market-wide headlines published in the window.
 
     The feed carries no ticker, so its headlines are the market's rather than
-    the instrument's. It answers at most ``MAJOR_NEWS_CAP`` headlines per call
-    and keeps the newest ones; the client splits a window that comes back at
-    the cap and merges the halves, and when the window cannot be split further
-    it serves the rows it has and reports the cap it reached. So the rows that
-    come back are the newest ones the feed kept, and the answer says when the
-    window may hold more than they do.
+    the instrument's, and they go into the store's market directory. The feed
+    answers at most ``MAJOR_NEWS_CAP`` headlines per call and keeps the newest
+    ones; the client splits a window that comes back at the cap and merges the
+    halves, and when the window cannot be split further it serves the rows it
+    has and reports the cap it reached. So the rows that come back are the
+    newest ones the feed kept, and the answer says when the window may hold
+    more than they do.
     """
-    rows, cap = client.call_capped(
+    rows, cap = client.call_stored(
         "major_news",
         {
             "start_date": start.strftime("%Y%m%d"),
             "end_date": as_of.strftime("%Y%m%d"),
         },
+        SPECS["major_news"],
+        ts_code="",
         fields=MAJOR_NEWS_FIELDS,
     )
     dated = sorted(

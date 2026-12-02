@@ -6,9 +6,9 @@ survives a round trip, and a bare six-digit code is passed through untouched bec
 Tushare cannot infer the exchange from it.
 
 The client is the only place that talks to Tushare: it maps the API's error codes onto
-the engine's vendor errors, paces the calls, caches the answers and splits a date
-window that comes back at the row cap. Its tests use a hand-made transport instead of
-the network.
+the engine's vendor errors, paces the calls, reads and writes the local store and
+splits a date window that comes back at the row cap. Its tests use a hand-made
+transport instead of the network.
 
 The market vendor adjusts prices with the factor in force on the as-of date, never with
 today's factor: a dividend paid later rewrites the whole historical price series, and
@@ -50,6 +50,7 @@ from deskapp import (
     tushare_market,
     tushare_news,
     tushare_statements,
+    tushare_store,
     tushare_symbols,
 )
 from tradingagents.dataflows.errors import (
@@ -116,10 +117,10 @@ class _Transport:
         return payload
 
 
-def _client(payloads, token="test-token", cache_dir=None):
+def _client(payloads, token="test-token"):
     """A client whose transport answers with the preset payloads instead of Tushare."""
     transport = _Transport(payloads)
-    client = tushare_client.TushareClient(token=token, cache_dir=cache_dir)
+    client = tushare_client.TushareClient(token=token)
     client._post = transport
     return client, transport
 
@@ -252,43 +253,6 @@ class TushareClientCalls(unittest.TestCase):
         with self.assertRaises(VendorUnavailableError):
             client.call("daily", {"ts_code": "600519.SH"})
 
-    def test_rows_are_cached_and_a_second_call_makes_no_request(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
-                                        cache_dir=Path(tmp))
-            first = client.call("daily", {"ts_code": "600519.SH"})
-            second = client.call("daily", {"ts_code": "600519.SH"})
-        self.assertEqual(first, second)
-        self.assertEqual(len(transport.calls), 1)
-
-    def test_the_cache_key_separates_different_parameters(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
-                                         _payload(["ts_code", "close"], [["600519.SH", "1501.0"]])],
-                                        cache_dir=Path(tmp))
-            client.call("daily", {"ts_code": "600519.SH", "start_date": "20250101"})
-            client.call("daily", {"ts_code": "600519.SH", "start_date": "20250102"})
-        self.assertEqual(len(transport.calls), 2)
-
-    def test_the_cache_key_separates_different_field_lists(self):
-        """Same params, different field list -> two transport calls.
-
-        The rows carry different columns, so one cache entry cannot serve both.
-        The server answers with the same columns both times, so the cache key
-        alone has to keep the two calls apart.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
-                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
-                                        cache_dir=Path(tmp))
-            first = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code")
-            second = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
-            cached = list(Path(tmp).glob("daily-*.json"))
-        self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(len(cached), 2, "one cache file per field list")
-        self.assertEqual(first, [{"ts_code": "600519.SH", "close": "1500.0"}])
-        self.assertEqual(second, [{"ts_code": "600519.SH", "close": "1500.0"}])
-
     def test_a_response_at_the_row_cap_is_fetched_in_split_windows(self):
         """A capped response is re-queried in half-windows and the rows merged.
         Splitting is independent of which end the server keeps."""
@@ -371,87 +335,6 @@ class TushareClientCalls(unittest.TestCase):
                 self.assertEqual(len(got), expected_rows, "the answer came back")
                 self.assertEqual(cap, expected_cap, "the answer says whether it is short")
                 self.assertEqual(len(calls), 3, "the window and its two halves")
-
-    def test_a_capped_answer_is_kept_on_disk(self):
-        """A short answer is worth keeping: the tightest interface cannot spare the call.
-
-        The answer that is served says it is short, so keeping it costs the
-        reader nothing and saves the account a call it cannot spare.
-        """
-        rows = _dated_rows(1000, date(2025, 1, 1), per_day=1000)
-        post, calls = _capped_server(rows, 800, "newest")
-        with tempfile.TemporaryDirectory() as tmp:
-            client = tushare_client.TushareClient(token="test-token", cache_dir=Path(tmp))
-            client._post = post
-            client.call("major_news", {"start_date": "20250101", "end_date": "20250101"})
-            cached = list(Path(tmp).glob("major_news-*.json"))
-            client.call("major_news", {"start_date": "20250101", "end_date": "20250101"})
-        self.assertEqual(len(cached), 1, "the capped answer was kept on disk")
-        self.assertEqual(len(calls), 1, "the second call was served from the cache")
-
-    def test_a_truncated_answer_served_from_the_cache_still_says_it_is_truncated(self):
-        """The disk cache must not turn a short answer into a whole one.
-
-        The headline feed's truncated answer is kept, so the quota is not
-        re-bought -- but the answer that comes back off the disk has to say it
-        is short, or the truncation would be invisible.
-        """
-        rows = _dated_rows(1000, date(2025, 1, 1), per_day=1000)
-        post, calls = _capped_server(rows, 800, "newest")
-        with tempfile.TemporaryDirectory() as tmp:
-            client = tushare_client.TushareClient(token="test-token", cache_dir=Path(tmp))
-            client._post = post
-            first, first_cap = client.call_capped(
-                "major_news", {"start_date": "20250101", "end_date": "20250101"}
-            )
-            second, second_cap = client.call_capped(
-                "major_news", {"start_date": "20250101", "end_date": "20250101"}
-            )
-        self.assertEqual(first_cap, 800)
-        self.assertEqual(second_cap, 800, "the cached answer still says it is short")
-        self.assertEqual(len(second), 800)
-        self.assertEqual(len(calls), 1, "the second call was served from the cache")
-
-    def test_a_truncated_price_series_is_not_kept_on_disk(self):
-        """A short price series kept on disk would be the permanent answer.
-
-        The headline feed's truncated answer is kept, because its quota cannot
-        spare the call. A truncated price series is fetched again, so a run that
-        comes later does not read an earlier run's short series as the whole
-        window.
-        """
-        rows = [["2025010%d" % (n % 9 + 1), n] for n in range(6000)]
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["trade_date", "n"], rows),
-                                         _payload(["trade_date", "n"], rows)],
-                                        cache_dir=Path(tmp))
-            client.call("daily", {"ts_code": "600519.SH"})
-            cached = list(Path(tmp).glob("daily-*.json"))
-            client.call("daily", {"ts_code": "600519.SH"})
-        self.assertEqual(cached, [], "the truncated price series was not kept on disk")
-        self.assertEqual(len(transport.calls), 2, "the truncated window was fetched again")
-
-    def test_an_empty_answer_is_not_kept_on_disk(self):
-        """An empty window may fill up later, so it is not kept."""
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code"], [])], cache_dir=Path(tmp))
-            client.call("daily", {"ts_code": "600519.SH"})
-            cached = list(Path(tmp).glob("daily-*.json"))
-        self.assertEqual(cached, [], "an empty answer was not written to the cache")
-
-    def test_a_cache_that_cannot_be_written_does_not_cost_the_answer(self):
-        """A value the JSON encoder cannot write must not escape as a TypeError.
-
-        The rows are already in hand when the cache is written, so a cache that
-        cannot be written must not cost the caller its answer.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            client, _ = _client([_payload(["ts_code"], [["600519.SH"]])], cache_dir=Path(tmp))
-            rows = client.call("daily", {"ts_code": "600519.SH"})
-            # A row carrying a value JSON cannot write: the cache write must not raise.
-            client._write_cache("daily", {"ts_code": "600519.SH"}, "ts_code",
-                                ["ts_code"], [["600519.SH"], ["a", {1, 2}]])
-        self.assertEqual(rows, [{"ts_code": "600519.SH"}])
 
     def test_the_adjustment_factors_have_a_row_cap(self):
         """Without a cap a long factor window would be truncated silently."""
@@ -647,59 +530,288 @@ class TushareClientCalls(unittest.TestCase):
         self.assertNotIn("dummy-key-abc123", str(caught.exception))
         self.assertIn("***", str(caught.exception))
 
-    def test_an_empty_cache_file_is_fetched_again(self):
-        """An empty cache entry is a miss: a failed fetch must not poison the cache forever."""
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
-                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
-                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
-                                        cache_dir=Path(tmp))
-            client.call("daily", {"ts_code": "600519.SH"})
-            cached = next(Path(tmp).glob("daily-*.json"))
-            cached.write_text("", encoding="utf-8")
-            rows = client.call("daily", {"ts_code": "600519.SH"})
-            self.assertEqual(len(transport.calls), 2)
-            # an entry that holds no rows is empty as well
-            cached.write_text(json.dumps({"fields": ["ts_code", "close"], "items": []}),
-                              encoding="utf-8")
-            rows = client.call("daily", {"ts_code": "600519.SH"})
-            self.assertEqual(len(transport.calls), 3)
-        self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
 
-    def test_a_cached_file_missing_a_column_is_fetched_again(self):
-        """A cache entry that lost a column is a miss, not an answer with a zero in it."""
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
-                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
-                                        cache_dir=Path(tmp))
-            client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
-            cached = next(Path(tmp).glob("daily-*.json"))
-            entry = json.loads(cached.read_text(encoding="utf-8"))
-            entry["fields"] = ["ts_code"]
-            entry["items"] = [["600519.SH"]]
-            cached.write_text(json.dumps(entry), encoding="utf-8")
-            rows = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
-        self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
+class _ByInterface:
+    """A stand-in for the network: every interface answers with its own payloads.
 
-    def test_a_cached_file_with_a_short_row_is_fetched_again(self):
-        """A cache entry whose row lost a value is a miss, not an answer with a hole.
+    The payloads of an interface are used in order and the last one answers
+    every call after it, so a test does not have to know how many calls the
+    client will make, nor in which order it will make them.
+    """
 
-        The entry still names every column the caller asked for, so only the
-        row's own length can tell that it is broken.
+    def __init__(self, answers):
+        self.answers = {name: list(payloads) for name, payloads in answers.items()}
+        self.calls = []
+
+    def __call__(self, api_name, params, fields=""):
+        self.calls.append((api_name, dict(params), fields))
+        payloads = self.answers.get(api_name)
+        if not payloads:
+            raise AssertionError(f"the client asked for an unexpected interface: {api_name}")
+        payload = payloads.pop(0)
+        if not payloads:
+            payloads.append(payload)
+        return payload
+
+    def asked(self, api_name):
+        """The params the client asked this interface for, in order."""
+        return [params for name, params, _ in self.calls if name == api_name]
+
+
+def _headlines(count, day):
+    """Headlines published on one day, each with its own title."""
+    return [{"title": f"头条{n}", "src": "凤凰财经", "pub_time": f"{day} 09:00:00"}
+            for n in range(count)]
+
+
+def _headline_payload(count, day):
+    """A Tushare answer carrying a day of headlines."""
+    return _payload(["title", "src", "pub_time"],
+                    [[row["title"], row["src"], row["pub_time"]] for row in _headlines(count, day)])
+
+
+class TushareStoredCalls(unittest.TestCase):
+    """The client reads the store first and asks the vendor only for what it is missing."""
+
+    CODE = "600519.SH"
+    NAME = "贵州茅台"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = tushare_store.TushareStore(root=self.root)
+        patcher = mock.patch.object(tushare_client, "_store", return_value=self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _client(self, answers, token="test-token"):
+        """A client whose transport answers per interface instead of going to Tushare."""
+        transport = _ByInterface(answers)
+        client = tushare_client.TushareClient(token=token)
+        client._post = transport
+        return client, transport
+
+    def _window(self, start, end):
+        """The window of a daily call."""
+        return {"ts_code": self.CODE, "start_date": start, "end_date": end}
+
+    def _daily(self, client, window):
+        """The rows of a stored daily call, and the cap the answer came back at."""
+        return client.call_stored("daily", window, tushare_store.SPECS["daily"], self.CODE)
+
+    def test_the_window_is_fetched_once_and_the_next_call_asks_only_for_the_tail(self):
+        """A window the store holds is not fetched again: only its newest days are.
+
+        The number of calls must not grow with the width of the window: a run
+        that asks for a year of bars and a run that asks for a week of them
+        must cost the same the second time.
         """
-        with tempfile.TemporaryDirectory() as tmp:
-            client, transport = _client([_payload(["ts_code", "close"], [["600519.SH", "1500.0"]]),
-                                         _payload(["ts_code", "close"], [["600519.SH", "1500.0"]])],
-                                        cache_dir=Path(tmp))
-            client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
-            cached = next(Path(tmp).glob("daily-*.json"))
-            entry = json.loads(cached.read_text(encoding="utf-8"))
-            entry["items"] = [["600519.SH"]]
-            cached.write_text(json.dumps(entry), encoding="utf-8")
-            rows = client.call("daily", {"ts_code": "600519.SH"}, fields="ts_code,close")
-        self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(rows, [{"ts_code": "600519.SH", "close": "1500.0"}])
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]]),
+                      _payload(["trade_date", "close"], [["20240130", "11.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+        window = self._window("20240101", "20240131")
+
+        first, first_cap = self._daily(client, window)
+        second, second_cap = self._daily(client, window)
+
+        self.assertIsNone(first_cap)
+        self.assertIsNone(second_cap)
+        asked = transport.asked("daily")
+        self.assertEqual(len(asked), 2, "one call per window")
+        self.assertEqual((asked[0]["start_date"], asked[0]["end_date"]),
+                         ("20240101", "20240131"), "the whole window the first time")
+        self.assertEqual((asked[1]["start_date"], asked[1]["end_date"]),
+                         ("20240127", "20240131"), "the tail of it the second time")
+        # And the rows of the first call are still in the answer.
+        self.assertEqual([row["trade_date"] for row in first], ["20240102"])
+        self.assertEqual([row["trade_date"] for row in second], ["20240102", "20240130"])
+
+    def test_the_part_the_store_holds_is_not_asked_for_again(self):
+        """The request carries the gap, not the window the caller asked for."""
+        self.store.merge(self.CODE, "daily", [_bar("20240105", "10.00")],
+                         covered=("20240101", "20240110"))
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240112", "10.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+
+        self._daily(client, self._window("20240101", "20240120"))
+
+        asked = transport.asked("daily")
+        self.assertEqual(len(asked), 1)
+        self.assertEqual((asked[0]["start_date"], asked[0]["end_date"]),
+                         ("20240111", "20240120"), "the days the store does not hold")
+
+    def test_the_answer_holds_the_rows_of_the_whole_window(self):
+        """The rows that come back are the window's rows, not only the fetched ones."""
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]]),
+                      _payload(["trade_date", "close"], [["20240112", "11.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+
+        first, _ = self._daily(client, self._window("20240101", "20240110"))
+        second, _ = self._daily(client, self._window("20240101", "20240120"))
+
+        self.assertEqual([row["trade_date"] for row in first], ["20240102"])
+        self.assertEqual([row["trade_date"] for row in second], ["20240102", "20240112"],
+                         "the rows of the earlier window are in the answer too")
+
+    def test_a_whole_answer_confirms_the_range_it_was_asked_for(self):
+        """The store knows the range it holds whole, so it will not ask for it again."""
+        client, _ = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+
+        self._daily(client, self._window("20240101", "20240131"))
+
+        self.assertEqual(self.store.covered(self.CODE, "daily"), [("20240101", "20240131")])
+
+    def test_an_answer_that_came_back_at_the_cap_confirms_nothing(self):
+        """A short answer may have dropped rows, so its range is asked for again.
+
+        A window that came back at the feed's row cap is not the whole window:
+        the rows it dropped may be exactly the rows that were missing. The
+        range therefore stays unconfirmed, and the next call asks for the
+        whole window instead of only its tail.
+        """
+        client, transport = self._client({
+            "major_news": [_headline_payload(800, "2024-01-01")],
+        })
+        window = {"start_date": "20240101", "end_date": "20240131"}
+
+        _, first_cap = client.call_stored("major_news", window,
+                                          tushare_store.SPECS["major_news"], "")
+        client.call_stored("major_news", window, tushare_store.SPECS["major_news"], "")
+
+        self.assertEqual(first_cap, 800, "the answer says it is short")
+        self.assertEqual(self.store.covered("", "major_news"), [],
+                         "a short answer confirms nothing")
+        windows = [params for params in transport.asked("major_news")
+                   if (params["start_date"], params["end_date"]) == ("20240101", "20240131")]
+        self.assertEqual(len(windows), 2, "the window was asked for twice")
+        self.assertEqual(windows[1]["start_date"], "20240101",
+                         "the whole window is asked again, not only its tail")
+
+    def test_a_row_the_store_holds_from_later_is_not_in_the_answer(self):
+        """The store holds rows from after the window; the answer is the window's rows.
+
+        The store accumulates what was ever fetched, so it holds rows from
+        after the as-of date; the answer must not carry them.
+        """
+        self.store.merge(self.CODE, "daily", [_bar("20240201", "10.00")],
+                         covered=("20240201", "20240201"))
+        client, _ = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+
+        rows, _ = self._daily(client, self._window("20240101", "20240110"))
+
+        self.assertEqual([row["trade_date"] for row in rows], ["20240102"])
+
+    def test_the_window_keeps_the_spelling_the_caller_used(self):
+        """A window given as YYYY-MM-DD is asked for the same way, gap included."""
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+        window = self._window("2024-01-01", "2024-01-31")
+
+        self._daily(client, window)
+        self._daily(client, window)
+
+        asked = transport.asked("daily")
+        self.assertEqual((asked[0]["start_date"], asked[0]["end_date"]),
+                         ("2024-01-01", "2024-01-31"))
+        self.assertEqual((asked[1]["start_date"], asked[1]["end_date"]),
+                         ("2024-01-27", "2024-01-31"), "the gap is asked for in the same spelling")
+
+    def test_the_data_of_no_ticker_is_not_named(self):
+        """The market-wide data belongs to no ticker, so no name is fetched for it."""
+        client, transport = self._client({
+            "major_news": [_headline_payload(1, "2024-01-02")],
+        })
+
+        client.call_stored("major_news", {"start_date": "20240101", "end_date": "20240131"},
+                           tushare_store.SPECS["major_news"], "")
+
+        self.assertEqual(transport.asked("stock_basic"), [],
+                         "the data of no ticker asked for no name")
+
+    def test_a_window_that_is_not_given_is_refused_before_anything_is_fetched(self):
+        """A stored call without a window is a caller's mistake, and it costs no call."""
+        client, transport = self._client({})
+
+        with self.assertRaises(ValueError) as caught:
+            client.call_stored("daily", {"ts_code": self.CODE},
+                               tushare_store.SPECS["daily"], self.CODE)
+
+        message = str(caught.exception)
+        self.assertIn("daily", message, "the message names the interface")
+        self.assertIn("start_date", message)
+        self.assertIn("end_date", message)
+        self.assertEqual(transport.calls, [], "nothing was fetched")
+
+    def test_the_directory_carries_the_stock_name_and_the_name_is_fetched_once(self):
+        """The name is in the directory name, and it is fetched once."""
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+        window = self._window("20240101", "20240131")
+
+        self._daily(client, window)
+        self._daily(client, window)
+
+        self.assertEqual(len(transport.asked("stock_basic")), 1,
+                         "the name is fetched once, not once per window")
+        self.assertEqual(self.store.dataset_dir(self.CODE).name, f"{self.CODE}_{self.NAME}")
+
+    def test_a_name_that_cannot_be_fetched_does_not_stop_the_run(self):
+        """A name is for the reader's benefit only: the data is stored without one."""
+        client, transport = self._client({
+            "daily": [_payload(["trade_date", "close"], [["20240102", "10.00"]])],
+            "stock_basic": [_error(40203, "抱歉，您没有接口(stock_basic)访问权限")],
+        })
+
+        with self.assertLogs("deskapp.tushare_client", level="WARNING") as logs:
+            rows, cap = self._daily(client, self._window("20240101", "20240110"))
+
+        self.assertEqual([row["trade_date"] for row in rows], ["20240102"])
+        self.assertIsNone(cap)
+        self.assertTrue(any("stock_basic" in line for line in logs.output),
+                        "the failure is said out loud")
+        self.assertEqual(self.store.dataset_dir(self.CODE).name, self.CODE,
+                         "the directory is the code alone")
+        self.assertEqual(len(transport.asked("daily")), 1, "the data was fetched all the same")
+
+    def test_a_truncated_answer_from_the_store_still_says_it_is_truncated(self):
+        """The store must not turn a short answer into a whole one.
+
+        A truncated answer confirms nothing, so the range is asked for again
+        -- and the answer that comes back has to say it is short, or the
+        truncation would be invisible.
+        """
+        client, transport = self._client({
+            "major_news": [_headline_payload(800, "2024-01-01")],
+        })
+        window = {"start_date": "20240101", "end_date": "20240101"}
+
+        first, first_cap = client.call_stored("major_news", window,
+                                              tushare_store.SPECS["major_news"], "")
+        second, second_cap = client.call_stored("major_news", window,
+                                                tushare_store.SPECS["major_news"], "")
+
+        self.assertEqual(first_cap, 800)
+        self.assertEqual(second_cap, 800, "the answer still says it is short")
+        self.assertEqual(len(second), 800)
+        self.assertEqual(len(transport.asked("major_news")), 2,
+                         "the range was asked for again: a short answer confirms nothing")
 
 
 # The day the vendor's clock is fixed to. A test that pins "today" cannot have
@@ -1784,6 +1896,14 @@ class _FakeNews:
         cap = tushare_client.ROW_CAPS.get(api_name) if api_name in self.capped else None
         return rows, cap
 
+    def call_stored(self, api_name, params, spec, ts_code="", fields=""):
+        """The rows and the cap, as the client answers them from the store.
+
+        The fake stands in for the whole client, so the store is not here: the
+        rows it was given are the rows the window holds.
+        """
+        return self.call_capped(api_name, params, fields)
+
 
 def _report_rc_row(report_date, report_title, org_name="招商证券", quarter="2026Q4", **values):
     """One broker research-report row, shaped like Tushare's: amounts in 万元, prices in 元."""
@@ -1830,7 +1950,7 @@ class TushareNews(unittest.TestCase):
 
     def _global(self, fake, as_of="2025-11-30", look_back=None, limit=None):
         """The rendered global news, with the fake client standing in for the network."""
-        with mock.patch.object(tushare_news, "_cached_client", return_value=fake):
+        with mock.patch.object(tushare_news, "_client", return_value=fake):
             return tushare_news.get_tushare_global_news(as_of, look_back, limit)
 
     def test_announcements_come_back_in_the_requested_window(self):
@@ -2240,12 +2360,13 @@ class TushareNews(unittest.TestCase):
         self.assertIn("No market-wide headlines found between 2025-11-23 and 2025-11-30", text)
         self.assertNotIn("No global news found", text)
 
-    def test_the_global_news_is_fetched_once_and_read_from_the_cache_afterwards(self):
-        """The headline feed allows 40 calls a day; a second window must not cost one.
+    def test_the_global_news_is_fetched_again_only_for_the_newest_days(self):
+        """The store holds the window, so the next run asks the vendor for less.
 
-        The global news is kept on disk under the desk's own cache directory, so
-        the rest of the day's runs read the window from disk instead of
-        spending a call on a quota this account spends in minutes.
+        The headline feed allows 40 calls a day, and the news analyst asks for
+        the global news several times a run: a window that is fetched whole
+        every time would spend the account's quota in minutes. The store keeps
+        the window, so the second run asks only for the newest days of it.
         """
         calls = []
 
@@ -2257,16 +2378,20 @@ class TushareNews(unittest.TestCase):
             )
 
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(tushare_news, "TUSHARE_CACHE_DIR", Path(tmp)), \
-                    mock.patch.object(tushare_news, "_CACHED_CLIENT", None), \
+            store = tushare_store.TushareStore(root=Path(tmp))
+            with mock.patch.object(tushare_client, "_store", return_value=store), \
+                    mock.patch.object(tushare_news, "_CLIENT", None), \
                     mock.patch.dict(os.environ, {"TUSHARE_TOKEN": "test-token"}), \
                     mock.patch.object(tushare_client.TushareClient, "_post", post):
                 first = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
                 second = tushare_news.get_tushare_global_news("2025-11-30", 7, 10)
-            cached = list(Path(tmp).glob("major_news-*.json"))
         self.assertEqual(first, second)
-        self.assertEqual(len(calls), 1, "the second call was served from the disk cache")
-        self.assertEqual(len(cached), 1, "the window was kept on disk")
+        self.assertEqual(len(calls), 2, "the window was fetched twice")
+        self.assertEqual(calls[0][1]["start_date"], "20251123")
+        self.assertEqual(calls[0][1]["end_date"], "20251130")
+        self.assertEqual(calls[1][1]["start_date"], "20251126",
+                         "the second run asks only for the newest days of the window")
+        self.assertEqual(calls[1][1]["end_date"], "20251130")
 
 
 class TushareWiring(unittest.TestCase):

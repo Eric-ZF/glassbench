@@ -1,4 +1,4 @@
-"""Tushare API client: requests, error mapping, rate limiting and disk cache.
+"""Tushare API client: requests, error mapping, rate limiting and the local store.
 
 Every call to Tushare goes through this module, so the engine sees one error
 taxonomy instead of vendor-specific failures: a missing or rejected token is
@@ -16,33 +16,34 @@ quota is what ran out: an operator who read "no permission" would go and buy
 a permission the account already has.
 
 The client also owns the two things every vendor function would otherwise
-repeat: pacing the calls so the account stays under its limit, and caching the
-answers on disk. A cached entry that is empty or short of a column is treated
-as a miss, so a failed fetch cannot poison the cache forever. The pacing only
-works if the same client serves every call, so the vendor modules hold one
-client each rather than building one per call. The token is read from the
-environment when the request is made rather than when the client is built, so
-a client that was built before the desk loaded the token answers once the
-token is there.
+repeat: pacing the calls so the account stays under its limit, and keeping the
+answers in the local store. The store holds a ticker's data in one place, so
+a window it already holds is not fetched again: the client asks the store what
+it is missing and asks the vendor only for that. The pacing only works if the
+same client serves every call, so the vendor modules hold one client each
+rather than building one per call. The token is read from the environment
+when the request is made rather than when the client is built, so a client
+that was built before the desk loaded the token answers once the token is
+there.
 
 A window that comes back at the interface's row cap is not the whole window:
 the feed says nothing about the rows it dropped. The client splits such a
 window once and merges the halves, and when even that cannot be split -- a
 single day that comes back at the cap -- it serves the rows it has and says
 that the window may hold more. A hard failure would leave the analyst with
-nothing; a short answer that says it is short is usable and honest.
+nothing; a short answer that says it is short is usable and honest. Such an
+answer confirms nothing in the store: the range it was asked for is asked for
+again, because the rows it dropped may be exactly the rows that were missing.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
 import re
 import time
 from datetime import date, datetime, timedelta
-from pathlib import Path
 
 from tradingagents.dataflows.errors import (
     NoMarketDataError,
@@ -50,16 +51,11 @@ from tradingagents.dataflows.errors import (
     VendorUnavailableError,
 )
 
-from .settings import ENGINE_STATE_DIR
+from .tushare_store import DatasetSpec, TushareStore
 
 log = logging.getLogger("deskapp.tushare_client")
 
 TUSHARE_API = "https://api.tushare.pro"
-
-# The desk's own cache for Tushare's answers: a directory under the engine's
-# state directory, where the desk keeps what it shares with the engine, named
-# the way the desk names its other caches (see AIHF_DATA_CACHE in settings.py).
-TUSHARE_CACHE_DIR = ENGINE_STATE_DIR / "tushare_data_cache"
 
 # Row caps per interface. Where the documentation and the measurement disagree,
 # the smaller number wins: splitting earlier costs a few extra calls, splitting
@@ -82,14 +78,6 @@ ROW_CAPS = {
 # calls and a quota into a wall. One level still recovers a window that was
 # only a little too wide, and the answer says what the split could not get.
 MAX_SPLIT_DEPTH = 1
-
-# The interfaces whose truncated answer is kept on disk. The headline feed is
-# the one: its quota is the tightest on the account -- forty calls a day -- so
-# a truncated window is fetched once and the rest of the day's runs read it
-# from disk. Every other interface's truncated answer is fetched again: a
-# short price series kept on disk would become the permanent answer for a
-# price table, and a price table does not say that it is short.
-CACHEABLE_TRUNCATED = {"major_news"}
 
 # The seconds between two calls. Tushare's documented limit for most interfaces
 # is 500 calls a minute, which is 0.12 seconds apart.
@@ -133,6 +121,19 @@ QUOTA_PERIODS = {
     "天": "day", "日": "day", "小时": "hour", "分钟": "minute", "月": "month",
 }
 
+# The store the client reads and writes. One instance for the process, so every
+# vendor sees the same files; it is made on first use, so a caller that wants a
+# store of its own can put one there.
+_STORE: TushareStore | None = None
+
+
+def _store() -> TushareStore:
+    """The store the client reads and writes."""
+    global _STORE
+    if _STORE is None:
+        _STORE = TushareStore()
+    return _STORE
+
 
 def clamp_as_of(date_str: str | None) -> str:
     """Return date_str as YYYY-MM-DD, or today when it is None or in the future.
@@ -150,9 +151,9 @@ def clamp_as_of(date_str: str | None) -> str:
 
 
 class TushareClient:
-    """One Tushare client: a token, a cache directory and the pace of the calls."""
+    """One Tushare client: a token, the pace of the calls and the local store."""
 
-    def __init__(self, token: str | None = None, cache_dir: Path | None = None,
+    def __init__(self, token: str | None = None,
                  min_interval: float = DEFAULT_MIN_INTERVAL) -> None:
         # A token the caller passed is pinned: it is what the caller asked for.
         # A client built without one reads the environment when it makes the
@@ -162,7 +163,6 @@ class TushareClient:
         # was built would never recover.
         self._token = (token or "").strip()
         self._pinned = bool(self._token)
-        self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._min_interval = min_interval
         self._last_request: float | None = None
 
@@ -193,16 +193,68 @@ class TushareClient:
         rows = self._fetch(api_name, params, fields)
         return self._split_if_capped(api_name, params, fields, rows, depth=0)
 
+    # --- the window, read from the store and filled from the vendor -------------------
+    def call_stored(self, api_name: str, params: dict, spec: DatasetSpec,
+                    ts_code: str, fields: str = "") -> tuple[list[dict], int | None]:
+        """The rows of a window: the store's, and whatever the vendor is still missing.
+
+        The window is the one in ``params``. The store is asked what it does not
+        hold, the vendor is asked only for that, and the answer is written back:
+        a ticker's data accumulates in one place, and the next call for the same
+        window asks for less and less.
+
+        The rows that come back are the store's rows for the whole window, not
+        only the ones this call fetched: a window that was fetched last week
+        still holds its rows.
+
+        The second value is the row cap the answer came back at, as in
+        ``call_capped``. An answer that came back at the cap may have dropped
+        rows, so it confirms nothing: the range it was asked for is asked for
+        again, because the rows it dropped may be the rows that were missing.
+        """
+        start, end = _window_of(api_name, params)
+        store = _store()
+        gap = store.gap(ts_code, spec.name, start, end)
+        cap: int | None = None
+        if gap is not None:
+            rows, cap = self.call_capped(
+                api_name, {**params, "start_date": gap[0], "end_date": gap[1]}, fields
+            )
+            store.merge(ts_code, spec.name, rows, name=self._name_of(store, ts_code),
+                        covered=gap if cap is None else None)
+        return store.read(ts_code, spec.name, start, end), cap
+
+    def _name_of(self, store: TushareStore, ts_code: str) -> str | None:
+        """The ticker's Chinese name: the one its directory carries, or one that is fetched.
+
+        The name is in the directory name, for the reader's benefit only, so a
+        name that cannot be fetched must not stop the run: the directory is
+        then the code alone, and the data is stored just the same.
+        """
+        code = str(ts_code or "").strip()
+        if not code:
+            return None
+        known = store.name_of(code)
+        if known is not None:
+            return known
+        try:
+            rows = self.call("stock_basic", {"ts_code": code}, fields="ts_code,name")
+        except (NoMarketDataError, VendorNotConfiguredError, VendorUnavailableError) as exc:
+            log.warning("Tushare could not name %s: %s", code, exc)
+            return None
+        for row in rows:
+            name = str(row.get("name") or "").strip()
+            if name:
+                return name
+        return None
+
     # --- the request --------------------------------------------------------------------
     def _fetch(self, api_name: str, params: dict, fields: str) -> list[dict]:
-        """The rows for one request: the cache first, the API second."""
+        """The rows for one request."""
         import requests
 
         if not self.token:
             raise VendorNotConfiguredError("TUSHARE_TOKEN is not set: the Tushare vendor cannot be used")
-        cached = self._read_cache(api_name, params, fields)
-        if cached is not None:
-            return cached
         try:
             payload = self._post(api_name, params, fields)
         except requests.RequestException as exc:
@@ -225,16 +277,6 @@ class TushareClient:
                 f"Tushare answered {api_name} without the requested column(s) "
                 f"{', '.join(sorted(missing))}: the answer would be short"
             )
-        # A whole answer is worth keeping. A truncated one -- an answer that came
-        # back at the interface's row cap -- is kept only for the headline
-        # feed, whose quota the account cannot spare: the answer that is served
-        # says it is short, and the rows are the ones the feed kept. Every other
-        # interface's truncated answer is fetched again, so that a short price
-        # series cannot become the permanent answer for a price table. An empty
-        # answer is not kept: the window may fill up later.
-        truncated = _at_the_cap(api_name, len(rows))
-        if rows and not (truncated and api_name not in CACHEABLE_TRUNCATED):
-            self._write_cache(api_name, params, fields, response_fields, items)
         return rows
 
     def _post(self, api_name: str, params: dict, fields: str = "") -> dict:
@@ -268,53 +310,6 @@ class TushareClient:
         if not token:
             return text
         return text.replace(token, "***")
-
-    # --- the cache ---------------------------------------------------------------------
-    def _cache_path(self, api_name: str, params: dict, fields: str) -> Path | None:
-        """Where the answer for this request is kept, or None when caching is off."""
-        if self._cache_dir is None:
-            return None
-        key = json.dumps({"params": params, "fields": fields}, sort_keys=True, default=str)
-        digest = hashlib.md5(key.encode("utf-8"), usedforsecurity=False).hexdigest()
-        return self._cache_dir / f"{api_name}-{digest}.json"
-
-    def _read_cache(self, api_name: str, params: dict, fields: str) -> list[dict] | None:
-        """The cached rows for this request, or None when the cache cannot serve it."""
-        path = self._cache_path(api_name, params, fields)
-        if path is None or not path.exists():
-            return None
-        try:
-            entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(entry, dict):
-            return None
-        cached_fields = entry.get("fields")
-        items = entry.get("items")
-        if not isinstance(cached_fields, list) or not isinstance(items, list) or not items:
-            return None
-        if not _covers(cached_fields, fields):
-            return None
-        if any(not isinstance(item, list) or len(item) != len(cached_fields) for item in items):
-            return None
-        return [dict(zip(cached_fields, item)) for item in items]
-
-    def _write_cache(self, api_name: str, params: dict, fields: str,
-                     response_fields: list, items: list) -> None:
-        """Keep the answer on disk, so the next call for it needs no request."""
-        path = self._cache_path(api_name, params, fields)
-        if path is None:
-            return
-        entry = {"fields": list(response_fields), "items": [list(item) for item in items]}
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
-        except (OSError, TypeError, ValueError) as exc:
-            # The rows are already in hand: a cache that cannot be written must
-            # not cost the caller its answer. A value the JSON encoder cannot
-            # write is a TypeError, not an OSError, and it must not escape here
-            # either.
-            log.warning("Tushare cache write failed for %s: %s", api_name, exc)
 
     # --- the window that came back full ------------------------------------------------
     def _split_if_capped(self, api_name: str, params: dict, fields: str, rows: list[dict],
@@ -361,6 +356,21 @@ class TushareClient:
         raise NoMarketDataError(symbol, symbol, "the ts_code is empty or whitespace")
 
 
+def _window_of(api_name: str, params: dict) -> tuple[str, str]:
+    """The window a stored call is about, or an error naming what is missing.
+
+    A window the store cannot be asked about is a caller's mistake, and it is
+    caught before anything is fetched: the store would have to be asked for a
+    window it does not have.
+    """
+    missing = [key for key in ("start_date", "end_date") if not params.get(key)]
+    if missing:
+        raise ValueError(
+            f"Tushare {api_name} needs a window: {', '.join(missing)} is missing"
+        )
+    return str(params["start_date"]), str(params["end_date"])
+
+
 def _parse_date(value: str) -> date | None:
     """The date in a Tushare parameter: YYYYMMDD, or YYYY-MM-DD."""
     if not isinstance(value, str):
@@ -398,11 +408,6 @@ def _split_window(params: dict) -> list[dict]:
 def _requested_fields(fields: str) -> set[str]:
     """The field names the caller asked for."""
     return {name.strip() for name in (fields or "").split(",") if name.strip()}
-
-
-def _covers(answer_fields: list, requested: str) -> bool:
-    """Whether the answer carries every field the caller asked for."""
-    return _requested_fields(requested) <= set(answer_fields)
 
 
 def _at_the_cap(api_name: str, rows: int) -> bool:
