@@ -237,7 +237,19 @@ git commit -m "Tushare store: accumulate a ticker's data in one place, keyed by 
 **要求：**
 - 实现 Tushare 的中国宏观接口（`cn_gdp`、`cn_cpi`、`cn_ppi`、`cn_m`、`shibor`）
 - **引擎的宏观工具在 Tushare 变体下路由到 Tushare 实现**（现路由只到 FRED）
-- **显式映射表**：引擎问的指标名（FRED 口径：`cpi`、`core_pce`、`unemployment`、`fed_funds_rate`、`10y_treasury`、`yield_curve`）→ 中国的对应指标
+- **显式映射表**：引擎问的指标名（FRED 口径）→ 中国的对应指标。已从官方文档确认的部分：
+
+  | 引擎问的（FRED 口径） | 中国对应 | 可得性 |
+  |---|---|---|
+  | `cpi` | `cn_cpi` 居民消费价格指数（doc_id=228） | 积分接口，门槛待确认 |
+  | `core_pce` | **无对应**（核心 PCE 是美国特有口径，中国的 CPI/PPI 不是同一物） | 明确说明"该指标无中国口径" |
+  | `unemployment` | 中国城镇调查失业率（Tushare 有无对应接口**待探测**） | 无则明确说明 |
+  | `fed_funds_rate` | `shibor` 银行间同业拆放利率（doc_id=149，**120 积分**） | ✓ 可得 |
+  | `10y_treasury` | `yc_cb` 中债国债收益率曲线（doc_id=201） | ❌ **单独的权限接口**，积分买不到 |
+  | `yield_curve` | `yc_cb` | ❌ 单独的权限接口 |
+
+  **映射不到的指标必须明确说"该指标无中国口径"，绝不拿美国值充数**（硬要求）
+  **单独权限接口即使有积分也取不到**——映射表里写"无中国口径（该接口需单独开通权限）"
 - **映射不到的指标要明确说"该指标无中国口径"，不得拿美国值充数**（这是硬要求）
 - 宏观数据进 `_market/` 目录（无标的归属）
 - 探针：Tushare 的宏观接口返回结构未实测过——**先探字段再写**
