@@ -20,7 +20,7 @@ run's engine config).
 
 A run on an A-share ticker is served by a **Tushare vendor** instead of the engine's
 US ones. The run carries the variant `tushare_cn` (shown as **"Tushare A 股"** in the
-UI), and that variant names the vendor key `tushare` for eight of the engine's tool
+UI), and that variant names the vendor key `tushare` for nine of the engine's tool
 methods:
 
 | Engine tool | On the A-share path | Tushare interface |
@@ -31,13 +31,13 @@ methods:
 | `get_balance_sheet` / `get_cashflow` / `get_income_statement` | the statements, as announced | `balancesheet`, `cashflow`, `income` |
 | `get_news` | the broker research reports about the ticker | `report_rc` |
 | `get_global_news` | the market headlines of the last few days | `major_news` |
+| `get_macro_indicators` | **China's** macro series (§4.7) | `cn_cpi`, `cn_gdp`, `cn_ppi`, `cn_m`, `shibor` |
 
-Three tools are **not** routed to Tushare and keep their default vendor, because
+Two tools are **not** routed to Tushare and keep their default vendor, because
 Tushare has no equivalent for them:
 
 | Engine tool | Stays on | What that means for an A-share run |
 |---|---|---|
-| `get_macro_indicators` | FRED | US macro series (CPI, 10y Treasury, VIX). Not Chinese macro. |
 | `get_prediction_markets` | Polymarket | market-implied odds for US-centric topics. |
 | `get_insider_transactions` | Yahoo | Yahoo has no A-share insider filings; the answer says so. |
 
@@ -64,6 +64,73 @@ the data behind it:
 - The helper the desk substitutes is a private name in the engine's clone. If a future
   engine drops it, the desk keeps the engine's behaviour and says so in the log
   (`deskapp.tushare_snapshot`), rather than breaking every run.
+
+### 1.2 The local store
+
+Everything the desk fetches is kept, per ticker, under the engine's state directory
+(`state/tushare_store/`), so a second run of the same window fetches only what the
+store is missing:
+
+```
+state/tushare_store/
+  600519.SH_贵州茅台/
+    daily.csv                  raw daily bars
+    daily.index.json           the ranges this desk holds in full, and their types
+    adj_factor.csv
+    income.csv                 one row per (report period, announcement date)
+  _market/                     data that belongs to no ticker
+    major_news.csv             the market headlines
+    cn_cpi.csv                 the Chinese macro series
+```
+
+The **CSV is meant to be read**: the header is the field names, the rows are in date
+order, and a person can open it. Beside it, a small index says which ranges the
+dataset holds **in full**, how many rows it holds, and the type of every field — so a
+number comes back out of the store as a number rather than as text.
+
+The directory is named after the ticker and, where the vendor could tell the desk, the
+company's Chinese name (`600519.SH_贵州茅台`); a ticker whose name could not be
+fetched gets the directory `600519.SH` alone, and the data is stored just the same.
+
+**Only raw data is stored.** The bars are the raw bars and the adjustment factors are
+the raw factors; the adjusted price is worked out per run, on the factor in force on
+the as-of date (§5). Storing an adjusted price would put today's factor into
+yesterday's price and rewrite the history under the analyst.
+
+**A range is confirmed by a whole answer, not by the span of the rows.** A trading
+window holds no bar for the weekend in it, so a store that read the span of the rows as
+its coverage would believe the history is short on every run and fetch the whole window
+again — and nothing would ever be saved. The index therefore records the range the
+desk *asked for and got whole*.
+
+**An answer that is not whole confirms nothing.** That covers four cases, and in each
+of them the range is asked for again rather than being quietly claimed:
+
+- an answer that came back at the interface's row cap may have dropped rows;
+- an answer the store had to leave a row out of (a row it cannot place) is not whole;
+- an answer with no rows at all is not an answer about the data — the window may fill
+  up later (today's bar is not published yet, a suspension ends);
+- **the one exception** is the headline feed: it keeps only its newest rows, so the
+  rows it dropped are the old end of the window and can never be fetched again.
+  Re-asking for them would spend the account's tightest quota for nothing, so that
+  feed's short answer keeps its range.
+
+**The newest days are fetched again every time.** A dataset that refreshes its tail
+(the prices, the adjustment factors, `daily_basic`, the research reports, the Chinese
+macro series) re-fetches the last five days of the window on every run, so that a
+report published during the day reaches the store and is in the answer of the run that
+follows it. The statements are fetched whole every time instead, because a statement
+may have been restated.
+
+**What it saves is calls.** The same window a second time asks only for the part the
+store does not hold — for a tail dataset that is the last few days, and for the
+headline feed it is nothing at all — instead of the whole window, so a wider window
+does not cost more calls than a narrow one; and the statements went from one call per
+report period (up to two dozen) to **one** announcement-date window. The exact saving
+in calls and seconds has **not been measured** — it needs a live run against the
+account, because the calls themselves cost about 1.5 s each and the quota is the
+binding constraint. What is verifiable without a run is the shape of the saving: the
+second request for a window is for the gap, not for the window.
 
 ---
 
@@ -92,11 +159,13 @@ the data behind it:
 
 **The account needs access to the interfaces this path calls**: `daily`, `adj_factor`,
 `daily_basic`, `income`, `balancesheet`, `cashflow`, `fina_indicator`, `report_rc`,
-`major_news`. If one is missing, the API answers `40203` and the **call** fails
-loudly — the vendor raises the engine's "unavailable" error rather than returning an
-empty answer — while the **run** carries on and reports that data as unavailable
-(see §7). The same code also answers when the account has spent an interface's call
-quota, which is a different problem with a different fix (§6.1). The
+`major_news`, and — for the macro tool — `cn_cpi`, `cn_gdp`, `cn_ppi`, `cn_m` and
+`shibor`. `stock_basic` is called once per ticker, to put the Chinese name in the
+directory the data is stored in (§1.2). If one is missing, the API answers `40203` and
+the **call** fails loudly — the vendor raises the engine's "unavailable" error rather
+than returning an empty answer — while the **run** carries on and reports that data
+as unavailable (see §7). The same code also answers when the account has spent an
+interface's call quota, which is a different problem with a different fix (§6.1). The
 points/permission table is <https://tushare.pro/document/1?doc_id=290>; the
 per-interface quota is <https://tushare.pro/document/1?doc_id=108>.
 
@@ -296,6 +365,55 @@ response that is missing one of them into an error rather than a row with a hole
 it. A run's tables therefore have the same columns every time, even though the
 vendor's own answers do not.
 
+### 4.7 The macro series are China's, and they arrive late
+
+The macro tool asks for series by their American names (`cpi`, `unemployment`,
+`10y_treasury`, `core_pce`, ...). On the A-share path those names are answered from
+**China's own** series, or refused with a reason:
+
+| The engine asks for | On the A-share path |
+|---|---|
+| `cpi` | `cn_cpi`, the national consumer price index (`nt_yoy`, year over year) |
+| `ppi` | `cn_ppi`, the producer price index (`ppi_yoy`) |
+| `gdp` | `cn_gdp`, at current prices (`gdp_yoy`) |
+| `m2`, `money_supply` | `cn_m`'s M2 (`m2_yoy`) — there is no `cn_m2` interface; M2 is a field of `cn_m` |
+| `fed_funds_rate`, `federal_funds_rate`, `fed_funds` | `shibor`, the interbank rate, overnight (`on`) |
+
+Every other name the engine uses is answered with **"this indicator has no Chinese
+equivalent"** — and with *which kind* of "no", because they are different problems:
+
+- **a measure only the United States publishes** (`pce`, `core_pce`, `vix`,
+  `dollar_index`, `consumer_sentiment`, the US labour statistics — `nonfarm_payrolls`,
+  `payrolls`, `initial_claims`);
+- **an indicator Tushare has no interface for** (`unemployment`, `unemployment_rate`,
+  `industrial_production`, `retail_sales`, `housing_starts`,
+  `inflation_expectations`);
+- **an interface this account has no permission for** (`2y_treasury`, `10y_treasury`,
+  `30y_treasury`, `yield_curve`, `10y_2y_spread` — the Chinese government bond yield
+  curve, `yc_cb`, is a separately licensed interface);
+- **a series that exists but measures something else** (`core_cpi`: `cn_cpi` breaks the
+  index down by area, not into core and headline; `real_gdp`: `cn_gdp` is at current
+  prices and there is no constant-price series here);
+- and a measure of **another economy** (the euro-area aliases).
+
+An American value is never passed off as a Chinese one.
+
+**The figures arrive late, and the desk says by how much.** None of Tushare's macro
+interfaces carries a publication date: the fields are the period and the number, and
+nothing says when the number became public. FRED pins the vintage of every
+observation; there is no such thing here, so the desk applies a release lag of its
+own — **monthly figures 15 days after the period ends, quarterly figures 20 days
+after, daily figures the next day** — and states it in the answer. The rule is an
+approximation of the official calendar (the month's CPI is published somewhere between
+the 9th and the 15th of the next month), and it is deliberately late: a few days late
+is a missing data point, a few days early is information from the future. A period
+that had not been published by the as-of date is **not in the answer**, and every
+period in the table carries the day it was published.
+
+The macro series live in the store's market directory (§1.2) — they belong to no
+ticker — and their period is stored as the **end** of the period, because the release
+lag is counted from there.
+
 ---
 
 ## 5. Prices: the adjustment basis
@@ -338,7 +456,7 @@ run can say.
 | **Research-report text** (研报正文/摘要) | the `research_report` library, which carries the abstract and the PDF link, is behind a separately paid permission (`40203`) | each report appears as its title, broker, rating, forecast figures and target price — **no body, no abstract, no link** |
 | **Retail sentiment** (StockTwits, Reddit) | those services list US tickers; a Chinese code has no stream and no cashtag | the sentiment analyst's social blocks come back empty — `<stocktwits unavailable: HTTPError>` or `<no Reddit posts found mentioning 600519.SH across ...>`; its news block is Tushare's broker research reports, the ticker feed |
 | **Insider transactions** | not a Tushare interface | the tool stays on Yahoo: `No insider transactions reported for symbol '600519.SS'` |
-| **China macro data** | FRED and Polymarket are not routed to Tushare | US macro series and market-implied odds; no Chinese macro |
+| **China macro data** | the five Chinese series Tushare carries are served (§4.7), but most of what the engine asks for has **no Chinese counterpart** — the US labour statistics, the core-PCE price index, the government bond yield curve | the macro answer says which kind of "no" it is, per indicator (§4.7); an American value is never used in its place |
 | **Hong Kong stocks** | Tushare spells its Hong Kong codes with five digits, zero-padded (`00700.HK`), where the Yahoo path uses four (`0700.HK`); a wrong code comes back as **no rows**, not as an error | the Hong Kong market is **not available on this path**: only `.SH`, `.SZ` and `.SS` tickers take it (§3), so a `.HK` ticker runs the Yahoo path, and it needs Yahoo's four-digit spelling |
 
 ### 6.1 The row caps, the call quotas and the local store
@@ -359,7 +477,7 @@ calls. The caps are:
 |---|---|---|
 | `major_news` | 800 | **measured** — a 2-day, a 6-day, a 9-day, a 40-day and an 11-month window all came back at exactly 800 |
 | `report_rc` | 3000 | the documentation's 单次最大3000条; **5000** was measured on this account, so the desk splits at the smaller number |
-| `daily`, `adj_factor`, `daily_basic` | 6000 | the documentation (the field map's §1.2 table); the desk's own windows are far narrower, so this cap is a safety net |
+| `daily`, `adj_factor`, `daily_basic` | 6000 | the documentation (the field map's §1.5 table); the desk's own windows are far narrower, so this cap is a safety net |
 | `income`, `balancesheet`, `cashflow` | 100 | the documentation; the statements are asked for one announcement window at a time, which brings back about two dozen rows, so they never come near it |
 | `anns_d` | 2000 | the documentation; the desk cannot read this interface at all (no permission) |
 
@@ -414,10 +532,10 @@ nothing.
 
 **The local store.** The desk keeps what it has fetched, per ticker, under the
 engine's state directory (`state/tushare_store/<code>_<name>/`), one file per dataset
-plus a small index beside it. What it holds is the **raw** answer: the raw daily bars
-and the raw adjustment factors, never an adjusted price (§5). The store is also what
-makes the as-of rule in §4.1 possible — it is where the two versions of a restated
-report live side by side.
+plus a small index beside it — §1.2 has the layout and the rules. What it holds is
+the **raw** answer: the raw daily bars and the raw adjustment factors, never an
+adjusted price (§5). The store is also what makes the as-of rule in §4.1 possible —
+it is where the two versions of a restated report live side by side.
 
 What the store saves is **calls**: a window it already holds is not fetched again,
 only the part it does not hold. Two things are always fetched again — the newest days
@@ -495,13 +613,18 @@ not-configured error, check §2 first.
 7. It is **comparable with a US run** on the same vintage, but not on the same
    disclosure: A-share interim figures are year-to-date cumulative where a US 10-Q
    covers three months (§4.3, §4.4).
-8. The global headlines may be **a day old**: the store keeps the window it already
+8. The macro figures are **China's** (§4.7) and they are **late**: a month is
+   published about 15 days after it ends, a quarter about 20 days after, a day the
+   next day, so the newest macro figure in the answer is not the newest one in the
+   world — and a period that had not been published by the run's date is not in the
+   answer at all.
+9. The global headlines may be **a day old**: the store keeps the window it already
    has, so a window that ends today keeps serving the morning's headlines (§6.1).
-9. The global headlines may be **a short answer**: when the feed comes back at its
-   800-row cap the answer says that some headlines in the window may be missing,
-   because the feed does not say how many it dropped — and, for this feed, that it
-   keeps the newest rows (§6.1).
-10. Every figure is on Tushare's own scale — the units and the conversions are in
+10. The global headlines may be **a short answer**: when the feed comes back at its
+    800-row cap the answer says that some headlines in the window may be missing,
+    because the feed does not say how many it dropped — and, for this feed, that it
+    keeps the newest rows (§6.1).
+11. Every figure is on Tushare's own scale — the units and the conversions are in
     §4.5, and the tables carry their own labels. A field the answer does not carry is
     printed as `n/a`, never as a zero and never left out.
 

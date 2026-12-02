@@ -299,6 +299,59 @@ is the exception: it is a **datetime string** `YYYY-MM-DD HH:MM:SS`
 
 ---
 
+### 1.7 The store layer: key, date field, refresh
+
+Everything the desk fetches is accumulated in a local store
+(`backend/deskapp/tushare_store.py`), one directory per ticker
+(`state/tushare_store/<CODE>_<name>/`) and one file per dataset. The dataset's own
+three properties decide how the store treats it — the **key** that tells two rows of
+that dataset apart, the **date field** the store's windows and coverage are measured
+on, and the **refresh** rule that says how much of a window may be answered from
+what is already there:
+
+| Dataset | Key (what tells two rows apart) | Date field | Refresh | Tail |
+|---|---|---|---|---|
+| `daily` | `trade_date` | `trade_date` | tail | 5 days |
+| `adj_factor` | `trade_date` | `trade_date` | tail | 5 days |
+| `daily_basic` | `trade_date` | `trade_date` | tail | 5 days |
+| `income`, `balancesheet`, `cashflow` | `(end_date, ann_date)` | `ann_date` | always | n/a |
+| `fina_indicator` | `(end_date, ann_date)` | **`end_date`** | always | n/a |
+| `report_rc` | `(report_date, org_name, report_title, quarter)` | `report_date` | tail | 5 days |
+| `major_news` | `(title, src, pub_time)` | `pub_time` | tail | **0 days** |
+| `cn_cpi`, `cn_ppi`, `cn_gdp`, `cn_m`, `shibor` | `date` | `date` | tail | 5 days |
+
+Three things about that table are worth stating, because they are what the store's
+behaviour follows from:
+
+- **The date field is the field the interface's window bounds**, and it is not the same
+  field everywhere: the statements' window bounds the **announcement** date
+  (`ann_date`), `fina_indicator`'s bounds the **report period** (`end_date`), and the
+  macro series' bounds the **period** (normalised by the vendor to the period's
+  **end**, `YYYYMMDD`, because the release lag is counted from there).
+- **`refresh="tail"`** means the last `tail_days` days of a window are asked for again
+  on every run, so that a restatement of them reaches the store; **`refresh="always"`**
+  means the whole window is asked for again every time, which is what the statements
+  need because a statement may have been restated.
+- **`major_news` has no tail and keeps a short answer's range** (`keep_short`): the
+  feed serves only its newest rows, so the rows it dropped are the old end of the
+  window and can never be fetched again — asking again would spend the account's
+  tightest quota for nothing.
+
+**What the store records as covered** is the range it *asked for and got whole* — not
+the span of the rows it holds (a trading window holds no weekend rows, so the span is
+always shorter than the window). A range is therefore confirmed by a whole answer
+and by nothing else:
+
+| The answer | Confirms the range? |
+|---|---|
+| whole | yes |
+| came back at the interface's row cap | no — it may have dropped rows |
+| the store had to leave a row out of it | no — the store does not hold that row |
+| no rows at all | no — the window may fill up later |
+| came back at the cap, on the headline feed (`keep_short`) | yes — those rows can never be fetched again |
+
+---
+
 ## 2. Endpoint field map
 
 Field names are transcribed verbatim from the probe response — a wrong field
@@ -340,6 +393,13 @@ One row for `600519.SH`. `symbol` is the bare 6-digit code (`600519`) and
 must keep Tushare's spelling and not convert `.SH` to Yahoo's `.SS`.
 `list_date` is `YYYYMMDD`. `act_name` / `act_ent_type` carry the controlling
 shareholder and its type, in Chinese.
+
+**The desk asks it for two fields only** (`ts_code,name`), once per ticker: the
+Chinese name goes into the directory the ticker's data is stored in
+(`state/tushare_store/600519.SH_贵州茅台/`), which is for the reader's benefit
+only — the lookup is by code. The name is fetched **once**: the directory is
+fixed by the first write and never renamed, so a name fetched later would be
+thrown away.
 
 ### `trade_cal`
 
@@ -443,8 +503,8 @@ is a market-wide feed, and it stops at **800 rows** — the newest ones.
 Measured on 2026-12-02 (`backend/tools/tushare_probe_macro.py`, raw output in
 `docs/tushare-probe/probe8-output.txt`). These are the only Chinese series this
 account can read, and the engine's macro tool asks for the American ones by name,
-so the mapping between them is a table the desk has to keep (§"the mapping" in the
-user guide).
+so the mapping between them is a table the desk has to keep (§4.7 of the user
+guide).
 
 | Interface | Parameters | Rows | Period field | The figure an analyst wants |
 |---|---|---|---|---|
