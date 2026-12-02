@@ -41,7 +41,9 @@ Five rules give the store its meaning:
   confirm anything: the store does not hold those rows, so it must not claim
   to hold the window. The datasets whose dropped rows can never be fetched
   again are the exception (see ``keep_short``): the headline feed keeps only
-  its newest rows, so a row it drops comes back dropped every time.
+  its newest rows, so a row it drops comes back dropped every time. An answer
+  with no rows at all confirms nothing either: it is not an answer about the
+  data, it is an absence of one, and the window may fill up later.
 
 The name in a directory is there for the reader's benefit only. The lookup is
 by code, and the first write that knows a name fixes the directory for that
@@ -311,7 +313,13 @@ class TushareStore:
             # dropped every time, and confirming it saves a call every time.
             # The cost of that trade is a permanently malformed row making its
             # range fetched again and again: more calls, but no lost data.
-            if covered and not (dropped and not spec.keep_short):
+            #
+            # An answer with no rows at all confirms nothing either: it is not
+            # an answer about the data, it is an absence of one. The window
+            # may fill up later -- today's bar is not published yet, a
+            # suspension ends, the answer was a glitch -- and a range the
+            # store claims to hold is a range it will never ask for again.
+            if covered and incoming and not (dropped and not spec.keep_short):
                 window = (_parse_date(covered[0]), _parse_date(covered[1]))
                 if window[0] is not None and window[1] is not None and window[0] <= window[1]:
                     ranges = _with(ranges, (window[0], window[1]))

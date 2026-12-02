@@ -404,6 +404,31 @@ class Coverage(StoreTestCase):
     def test_nothing_is_covered_before_anything_is_stored(self):
         self.assertEqual(self.store.covered(CODE, "daily"), [])
 
+    def test_a_range_the_answer_had_no_rows_for_is_not_confirmed(self):
+        # An empty answer is not an answer about the data: the window may fill
+        # up later (today's bar is not published yet, a suspension that ends,
+        # a glitch), and a range the store claims to hold is a range it will
+        # never ask for again.
+        self.store.merge(CODE, "daily", [], covered=("20240101", "20240110"))
+
+        self.assertEqual(self.store.covered(CODE, "daily"), [],
+                         "an answer with no rows confirms nothing")
+
+    def test_an_empty_answer_leaves_the_window_open(self):
+        self.store.merge(CODE, "daily", [], covered=("20240101", "20240110"))
+
+        self.assertEqual(self.store.gap(CODE, "daily", "20240101", "20240110"),
+                         ("20240101", "20240110"),
+                         "the window is asked for again")
+
+    def test_an_empty_answer_confirms_nothing_even_over_rows_the_store_holds(self):
+        self.store.merge(CODE, "daily", [_daily("20240110")], covered=("20240110", "20240110"))
+
+        self.store.merge(CODE, "daily", [], covered=("20240101", "20240110"))
+
+        self.assertEqual(self.store.covered(CODE, "daily"), [("20240110", "20240110")],
+                         "the empty answer confirmed nothing")
+
     def test_an_answer_a_row_was_left_out_of_does_not_confirm_the_range(self):
         """A range is confirmed by a whole answer; an answer that lost a row is not whole.
 
