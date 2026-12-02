@@ -103,7 +103,7 @@ vendor 要 [D1..D5] 的日线
 | adj_factor | 交易日 | trade_date |
 | daily_basic | 交易日 | trade_date |
 | income / balancesheet / cashflow | (报告期, 公告日) | ann_date |
-| fina_indicator | (报告期, 公告日) | ann_date |
+| fina_indicator | (报告期, 公告日) | end_date（这个接口的窗口框的是报告期，实测 ✓） |
 | report_rc | (研报日, 机构, 标题, 预测期) | report_date |
 | major_news | (标题, 来源, 发布时间) | pub_time |
 | cn_* 宏观 | (指标, 日期) | 日期字段 |

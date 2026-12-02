@@ -73,8 +73,15 @@ row for report period 20250930.
 
 **Consequence for the vendor:** never hand an announcement-date window to
 `fina_indicator`, and never hand a report-period window to the three
-statements. Ask every statement interface with `period=<quarter end>` and filter
-`ann_date <= as_of` on the returned rows.
+statements. The three statements are asked with an **announcement-date window**
+whose end is the as-of date, and `fina_indicator` with a **report-period
+window**; the rows are then filtered on `ann_date <= as_of` themselves.
+
+(Asking each statement interface with `period=<quarter end>` and walking the
+periods backwards also works, and was what the desk did first — one call per
+report period, about two dozen calls where the window asks once. The window is
+what it uses now, because the announcement-date window was measured to work
+(§1.1(d)) and the per-period walk was not.)
 
 **A comparison pushed into `ann_date` was not honoured — but only one spelling
 was tried.** The probe sent the literal string `"<= <yyyymmdd>"` **with a
@@ -526,6 +533,13 @@ figure was published on the Nth". FRED pins the vintage with
 `realtime_start`/`realtime_end`; there is no equivalent here, so the desk has to
 apply a release lag of its own (monthly +15 days, quarterly +20 days, daily +1 day
 from the end of the period) and say so in the answer.
+
+**And the lag says nothing about which value is visible.** A macro series carries no
+version marker, so the store keys it by the period alone: a figure the vendor
+revises replaces the stored one, and a run dated before the revision reads the
+revised number. The desk cannot tell — the vendor does not say. The same holds for
+the daily bars and the adjustment factors. The statements are the exception, and
+only because they carry an announcement date, so their versions coexist (§1.2).
 
 ---
 

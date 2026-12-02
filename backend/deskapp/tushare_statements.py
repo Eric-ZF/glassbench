@@ -27,7 +27,7 @@ The date parameters are not the same on every interface, which was measured
 rather than recalled (see ``docs/tushare-field-map.md``): on the three
 statements ``start_date``/``end_date`` bound the **announcement** date, while on
 ``fina_indicator`` they bound the **report period**. Each interface is asked
-for one window of six years rather than one period at a time, and the
+for one window of seven years rather than one period at a time, and the
 announcement date is checked on the rows that come back.
 """
 
@@ -46,7 +46,7 @@ from .tushare_symbols import tushare_symbol
 REPORT_PERIODS = 5
 
 # How many years back the window reaches. A-share reports are dated to the
-# calendar quarter, so six years of windows hold about twenty-four report
+# calendar quarter, so seven years of windows hold about twenty-eight report
 # periods -- far more than the five the table shows.
 CANDIDATE_YEARS = 6
 
@@ -220,7 +220,7 @@ def _announced_periods(
 
     The window is one request: the statements' ``start_date`` and ``end_date``
     bound the announcement date, so one call brings back every report
-    announced in six years -- about twenty-four periods -- instead of one call
+    announced in seven years -- about twenty-eight periods -- instead of one call
     per period.
 
     Only the versions announced by the as-of date are used, and of those the

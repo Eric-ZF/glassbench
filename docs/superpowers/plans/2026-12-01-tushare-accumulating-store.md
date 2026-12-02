@@ -128,7 +128,7 @@ class TushareStore:
 | `adj_factor` | `("trade_date",)` | `trade_date` | tail |
 | `daily_basic` | `("trade_date",)` | `trade_date` | tail |
 | `income` / `balancesheet` / `cashflow` | `("end_date", "ann_date")` | `ann_date` | always |
-| `fina_indicator` | `("end_date", "ann_date")` | `ann_date` | always |
+| `fina_indicator` | `("end_date", "ann_date")` | `end_date`（**这个接口的窗口框的是报告期**，实测 ✓） | always |
 | `report_rc` | `("report_date", "org_name", "report_title", "quarter")` | `report_date` | tail |
 | `major_news` | `("title", "src", "pub_time")` | `pub_time` | tail |
 

@@ -33,6 +33,8 @@ import calendar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from tradingagents.dataflows.errors import VendorUnavailableError
+
 from .tushare_client import TushareClient, clamp_as_of
 from .tushare_store import TushareStore
 
@@ -402,7 +404,8 @@ def _series_rows(series: MacroSeries, start: date, as_of: date) -> list[dict]:
             series.api_name, _request(series, gap[0], gap[1]), fields=series.fields
         )
         client.store_call(series.api_name, store.merge, "", series.dataset,
-                          _normalised(series, rows), None, gap if cap is None else None)
+                          _normalised_or_error(series, rows), None,
+                          gap if cap is None else None)
     return client.store_call(series.api_name, store.read, "", series.dataset, start_text, end_text)
 
 
@@ -421,16 +424,37 @@ def _normalised(series: MacroSeries, rows: list[dict]) -> list[dict]:
     The date is the **end** of the period: the publication lag is counted
     from there, and a date at the start of the period would put the number
     thirty days early.
+
+    A row with no period at all is passed on as it is. The store cannot key
+    it -- the key is the date -- so it leaves the row out with a warning and
+    does not confirm the range, which is what an answer a row was left out
+    of means. Dropping it here instead would hide the loss from the store,
+    and the range would be confirmed over a row that is gone for good.
     """
     normalised = []
     for row in rows:
         period = row.get(series.period_field)
         if period is None:
+            normalised.append(dict(row))
             continue
         item = dict(row)
         item["date"] = _period_end(str(period))
         normalised.append(item)
     return normalised
+
+
+def _normalised_or_error(series: MacroSeries, rows: list[dict]) -> list[dict]:
+    """The rows the store can hold, or the engine's "the vendor could not answer".
+
+    A period that cannot be read -- a month of thirteen, a quarter of five --
+    is a broken answer, and it must not leave the vendor as a bare exception.
+    """
+    try:
+        return _normalised(series, rows)
+    except (ValueError, TypeError) as exc:
+        raise VendorUnavailableError(
+            f"Tushare {series.api_name} answered with a period that cannot be read: {exc}"
+        ) from None
 
 
 def _period_end(period: str) -> str:

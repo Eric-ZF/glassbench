@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tradingagents.dataflows.errors import VendorUnavailableError
+
 from deskapp import tushare_client, tushare_macro, tushare_store
 
 
@@ -201,6 +203,39 @@ class TushareMacro(unittest.TestCase):
             self._macro(client, "cpi", as_of="2025-11-30")
             self.assertEqual(len(transport.calls), asked_before + 1,
                              "the range is asked for again")
+
+    def test_a_row_with_no_period_is_left_out_and_the_range_is_not_confirmed(self):
+        """A row the store cannot key must not vanish before the store sees it.
+
+        If the macro path drops such a row itself, the store never learns
+        that the answer lost one, and it confirms a range it does not hold --
+        and the row is gone for good.
+        """
+        client, transport = self._client({"cn_cpi": [
+            _cpi_row("202510", 11.111),
+            {"month": None, "nt_val": 100.0, "nt_yoy": 99.999, "nt_mom": 0.0, "nt_accu": 0.0},
+        ]})
+
+        self._macro(client, "cpi", as_of="2025-11-30")
+
+        self.assertEqual(self.store.covered("", "cn_cpi"), [],
+                         "an answer a row was left out of confirms nothing")
+        stored = [str(row.get("nt_yoy")) for row in self.store.read("", "cn_cpi")]
+        self.assertNotIn("99.999", stored, "the row that could not be keyed is not stored")
+
+    def test_a_period_that_cannot_be_read_is_the_engine_s_error(self):
+        """A month of thirteen is a broken answer, not a crash.
+
+        The normalisation runs before the store is called, so its failure
+        would otherwise leave the vendor as a bare exception -- and the engine
+        knows three error types and nothing else.
+        """
+        client, transport = self._client({"cn_cpi": [
+            {"month": "202513", "nt_val": 100.0, "nt_yoy": 1.0, "nt_mom": 0.0, "nt_accu": 0.0},
+        ]})
+
+        with self.assertRaises(VendorUnavailableError):
+            self._macro(client, "cpi", as_of="2025-11-30")
 
     def test_the_aliases_are_recognised(self):
         """Every alias the engine asks for is answered, one way or the other."""

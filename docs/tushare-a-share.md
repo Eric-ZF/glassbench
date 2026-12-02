@@ -414,6 +414,15 @@ The macro series live in the store's market directory (§1.2) — they belong to
 ticker — and their period is stored as the **end** of the period, because the release
 lag is counted from there.
 
+**What the release lag does not do.** It says when a period *becomes visible*; it does
+not say which *value* is visible. A macro series carries no version marker, so a
+figure the vendor revises replaces the stored one, and a run dated before the
+revision reads the revised number. The desk cannot tell: the vendor does not say.
+The same is true of the daily bars and the adjustment factors — they are keyed by
+their date, with no version marker either. The statements are the exception, and
+only because they carry an announcement date (§4.1): there the versions coexist,
+and the as-of date picks the one that had been announced.
+
 ---
 
 ## 5. Prices: the adjustment basis
