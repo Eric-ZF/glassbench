@@ -37,7 +37,11 @@ Five rules give the store its meaning:
   believe the history is short on every run and ask for the whole window
   again, and nothing would ever be saved. An answer that came back at the
   interface's row cap confirms nothing either -- it may have dropped rows --
-  so that range is asked for again.
+  so that range is asked for again. Nor does an answer a row was left out of
+  confirm anything: the store does not hold those rows, so it must not claim
+  to hold the window. The datasets whose dropped rows can never be fetched
+  again are the exception (see ``keep_short``): the headline feed keeps only
+  its newest rows, so a row it drops comes back dropped every time.
 
 The name in a directory is there for the reader's benefit only. The lookup is
 by code, and the first write that knows a name fixes the directory for that
@@ -201,7 +205,11 @@ class TushareStore:
         was asked for it and did not come back at its row cap, so the rows for
         that range are all the rows there are. The rows the dataset holds may
         reach outside these ranges -- an answer that was cut short still brings
-        rows -- but only a whole answer confirms a range.
+        rows -- but only a whole answer confirms a range. An answer a row was
+        left out of is not whole either, so it confirms nothing: the store
+        does not hold that row, and a range it claims to hold is a range it
+        will never ask for again. The datasets whose dropped rows can never be
+        fetched again are the exception (see ``keep_short``).
 
         The range is the one that was asked for, not the span of the rows that
         came back. A trading window has no bar for the weekend in it, so the
@@ -264,6 +272,15 @@ class TushareStore:
         broken, so the answer as a whole cannot be placed in the dataset's
         timeline, and the batch is refused.
 
+        An answer a row was left out of is not a whole answer, so it confirms
+        nothing either: the store does not hold that row, and a range it
+        claims to hold is a range it will never ask for again. The datasets
+        whose dropped rows can never be fetched again are the exception (see
+        ``keep_short``): the headline feed keeps only its newest rows, so a
+        row it drops comes back dropped every time, and asking again buys
+        nothing. The cost of that trade is a permanently malformed row making
+        its range fetched again and again -- more calls, but no lost data.
+
         The write is a read-merge-replace under a lock, so two runs writing
         the same ticker at once lose nothing and leave a file that still
         parses. The index is written from what the file holds rather than
@@ -273,7 +290,7 @@ class TushareStore:
         fetched again.
         """
         spec = _spec(dataset)
-        incoming = _placeable(rows, spec)
+        incoming, dropped = _placeable(rows, spec)
         directory = self._write_directory(ts_code, name)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{spec.name}.csv"
@@ -285,7 +302,16 @@ class TushareStore:
                 if not _file_holds(path, merged):
                     return _read_dataset(directory, spec)
             ranges = _ranges_of(_read_index(index_path))
-            if covered:
+            # A range is confirmed by a whole answer. An answer a row was left
+            # out of is not whole: the rows that were dropped may be exactly
+            # the rows the range was asked for, so the range is not confirmed
+            # and it is asked for again. The datasets whose dropped rows can
+            # never be fetched again are the exception -- the headline feed
+            # keeps only its newest rows, so a row it dropped comes back
+            # dropped every time, and confirming it saves a call every time.
+            # The cost of that trade is a permanently malformed row making its
+            # range fetched again and again: more calls, but no lost data.
+            if covered and not (dropped and not spec.keep_short):
                 window = (_parse_date(covered[0]), _parse_date(covered[1]))
                 if window[0] is not None and window[1] is not None and window[0] <= window[1]:
                     ranges = _with(ranges, (window[0], window[1]))
@@ -496,29 +522,44 @@ def _format(day: date, template: str) -> str:
     return day.isoformat() if "-" in str(template) else day.strftime("%Y%m%d")
 
 
-def _placeable(rows: list[dict], spec: DatasetSpec) -> list[dict]:
-    """The rows that can be placed in the dataset, and a warning for the ones that cannot.
+def _placeable(rows: list[dict], spec: DatasetSpec) -> tuple[list[dict], int]:
+    """The rows that can be placed in the dataset, and how many were left out.
 
     A row that cannot be told apart -- it has none of the key fields -- has
-    no identity: it is left out, with a warning, and the rows around it are
-    stored. It must not land on an empty key, where it would collide with
-    every other row that has no key either.
+    no identity: it is left out, and the rows around it are stored. It must
+    not land on an empty key, where it would collide with every other row
+    that has no key either.
 
     A row whose day cannot be read is a different thing: the answer's date
     column is broken, and the answer as a whole cannot be placed in the
     dataset's timeline. That refuses the batch, and the caller turns the
     refusal into the engine's "the vendor could not answer".
+
+    The rows left out are said out loud once for the whole batch: how many,
+    and why the first one was left out. Fifty malformed rows are one
+    problem, not fifty, and the row itself is not logged -- it may hold the
+    vendor's whole answer in it.
     """
     placeable = []
+    dropped = 0
+    reason = ""
     for row in rows:
-        try:
-            _row_key(row, spec)
-        except ValueError as exc:
-            log.warning("Tushare store: a %s row was left out: %s", spec.name, exc)
+        missing = _missing_keys(row, spec)
+        if missing:
+            dropped += 1
+            reason = reason or ", ".join(missing)
             continue
-        _row_date(row, spec)
+        _row_date(row, spec)  # a row with no day cannot be placed
         placeable.append(row)
-    return placeable
+    if dropped:
+        log.warning("Tushare store: %d of the %s rows were left out: the first has no %s",
+                    dropped, spec.name, reason)
+    return placeable, dropped
+
+
+def _missing_keys(row: dict, spec: DatasetSpec) -> list[str]:
+    """The key fields the row does not carry: without them it cannot be told apart."""
+    return [field for field in spec.key if not _cell(row.get(field)).strip()]
 
 
 def _row_key(row: dict, spec: DatasetSpec) -> tuple[str, ...]:

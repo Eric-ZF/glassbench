@@ -331,6 +331,24 @@ class Refusing(StoreTestCase):
         self.assertEqual(len(rows), 1, "the good row was stored")
         self.assertEqual(rows[0]["quarter"], "2026Q4")
 
+    def test_the_rows_left_out_are_said_out_loud_once(self):
+        """One batch, one warning: how many, and why the first one was left out.
+
+        Fifty malformed rows are one problem, not fifty, and a row may hold
+        the vendor's whole answer in it -- so the row itself is not logged.
+        """
+        bad = [{"ts_code": CODE, "ann_date": "", "revenue": "100"},
+               {"ts_code": CODE, "ann_date": "", "revenue": "200"},
+               {"ts_code": CODE, "ann_date": "", "revenue": "300"}]
+
+        with self.assertLogs("deskapp.tushare_store", level="WARNING") as logs:
+            self.store.merge(CODE, "income", bad)
+
+        self.assertEqual(len(logs.output), 1, "the batch is said out loud once")
+        self.assertIn("3", logs.output[0], "the warning says how many rows were left out")
+        self.assertIn("end_date", logs.output[0], "and why the first one was")
+        self.assertNotIn("revenue", logs.output[0], "the row itself is not in the log")
+
     def test_a_row_with_an_unreadable_date_is_refused_and_writes_nothing(self):
         row = {"ts_code": CODE, "trade_date": "not a day", "close": "10.00"}
 
@@ -385,6 +403,39 @@ class Coverage(StoreTestCase):
 
     def test_nothing_is_covered_before_anything_is_stored(self):
         self.assertEqual(self.store.covered(CODE, "daily"), [])
+
+    def test_an_answer_a_row_was_left_out_of_does_not_confirm_the_range(self):
+        """A range is confirmed by a whole answer; an answer that lost a row is not whole.
+
+        The rows that were dropped may be exactly the rows the range was
+        asked for, so the range is not confirmed and it is asked for again.
+        """
+        bad = {"ts_code": CODE, "trade_date": "", "close": "10.00"}
+
+        with self.assertLogs("deskapp.tushare_store", level="WARNING"):
+            self.store.merge(CODE, "daily", [_daily("20240105"), bad],
+                             covered=("20240101", "20240110"))
+
+        self.assertEqual(self.store.covered(CODE, "daily"), [],
+                         "the range was not confirmed: a row was left out of the answer")
+        self.assertEqual(len(self.store.read(CODE, "daily")), 1, "the good row was stored")
+
+    def test_the_headline_feed_confirms_a_range_even_when_a_row_was_left_out(self):
+        """The feed keeps only its newest rows: the row it dropped can never come back.
+
+        Asking for that range again would cost a call every time and buy
+        nothing, so the range is confirmed even though a row was left out.
+        """
+        headline = {"title": "零跑董事长回应一汽入股", "src": "凤凰财经",
+                    "pub_time": "2025-11-27 23:58:13"}
+        bad = {"title": "", "src": "凤凰财经", "pub_time": "2025-11-27 23:58:13"}
+
+        with self.assertLogs("deskapp.tushare_store", level="WARNING"):
+            self.store.merge("", "major_news", [headline, bad],
+                             covered=("20251123", "20251130"))
+
+        self.assertEqual(self.store.covered("", "major_news"), [("20251123", "20251130")])
+        self.assertEqual(len(self.store.read("", "major_news")), 1, "the good row was stored")
 
     def test_the_index_row_count_follows_the_file(self):
         self.store.merge(CODE, "daily", [_daily("20240101"), _daily("20240102")])

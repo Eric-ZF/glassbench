@@ -149,6 +149,12 @@ class TushareStore:
   **日期读不出来的行拒绝整批**（日期是整个数据集的排序依据，整批都放不进去），
   客户端把存储抛出的 `ValueError` / `OSError` 转成引擎的 `VendorUnavailableError`
   ——**裸异常不许穿出客户端**
+- **答里被丢过行的回答不算完整**：存储丢过行的回答**不确认任何区间**
+  （除非该数据集的行丢了永远补不回来 —— `keep_short=True` 的市场头条）：
+  存储里没有那些行，就不能记着"已覆盖这个窗口"，否则那一段**永远不会被重新取回**。
+  **代价**：一个永久畸形的行会让那一段**每次都被重取**（多花调用，但不丢数据）——
+  **宁可多花调用，不可静默丢数据** ✓
+  （"确认不确认"由**存储**说了算：客户端不知道丢没丢行，存储知道。）
 - `gap(start, end)`：返回本地覆盖区间**与请求窗口的差集**——`refresh="tail"` 时还要额外把窗口最后 `tail_days` 天算作缺口；`refresh="always"` 时返回整个窗口
   （`tail_days=0` 的数据集没有尾部：窗口覆盖了，一个请求都不发）
 - 并发：写入用 `backend/deskapp/files.py` 的 `locked` 锁住该数据集文件；写入是"读-合并-原子替换"（写临时文件后 `os.replace`）
@@ -206,7 +212,9 @@ git commit -m "Tushare store: accumulate a ticker's data in one place, keyed by 
   **只在这个标的还没有目录时取**：目录名第一次写入就钉死、永不重命名，
   之后再取到的名字会被丢弃，白花一次调用
 - **一条畸形厂商行不许拖垮整个回答**：存储跳过定位不了的行（warning），
-  其余行照常写入；客户端把存储的 `ValueError`/`OSError` 转成 `VendorUnavailableError`
+  其余行照常写入；客户端把存储的 `ValueError`/`OSError` 转成 `VendorUnavailableError`。
+  **答里被丢过行的回答不算完整** → 那一段不被确认（`keep_short` 的数据集除外），
+  于是它每次都被重取：**宁可多花调用，不可静默丢数据** ✓
 - 头条（`major_news`）改走 `call_stored`——配额 40 次/天，参数键缓存下线后没人接手就会烧穿。
   它**不回源尾部**（`tail_days=0`）：同一个窗口第二次直接读存储，一个请求都不发；
   窗口往前滑一天时只取那一天。截断的回答**确认它那一段**（`keep_short=True`）：

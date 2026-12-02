@@ -35,6 +35,9 @@ that the window may hold more. A hard failure would leave the analyst with
 nothing; a short answer that says it is short is usable and honest. Such an
 answer confirms nothing in the store: the range it was asked for is asked for
 again, because the rows it dropped may be exactly the rows that were missing.
+The same goes for an answer the store had to leave a row out of, unless the
+dataset says those rows can never be fetched again -- the headline feed keeps
+only its newest rows, so its dropped row comes back dropped every time.
 """
 
 from __future__ import annotations

@@ -763,6 +763,51 @@ class TushareStoredCalls(unittest.TestCase):
             with self.assertRaises(VendorUnavailableError):
                 self._daily(client, self._window("20240101", "20240110"))
 
+    def test_an_answer_a_row_was_left_out_of_does_not_confirm_the_range(self):
+        """A row the store could not place makes the answer short: the range is asked again.
+
+        The store holds no row for the window, so it must not claim to hold
+        the window: a range confirmed by an answer that lost a row is never
+        fetched again, and the rows that were lost are lost for good.
+        """
+        payload = _payload(["trade_date", "close"], [["", "10.00"], ["", "11.00"]])
+        client, transport = self._client({
+            "daily": [payload],
+            "stock_basic": [_payload(["ts_code", "name"], [[self.CODE, self.NAME]])],
+        })
+        window = self._window("20240101", "20240110")
+
+        rows, cap = self._daily(client, window)
+
+        self.assertEqual(rows, [], "no row could be placed")
+        self.assertIsNone(cap)
+        self.assertEqual(self.store.covered(self.CODE, "daily"), [],
+                         "an answer a row was left out of is not a whole answer")
+        # And the range is asked for again.
+        self._daily(client, window)
+        asked = [params for params in transport.asked("daily")
+                 if (params["start_date"], params["end_date"]) == ("20240101", "20240110")]
+        self.assertEqual(len(asked), 2, "the range was asked for again")
+
+    def test_a_call_without_a_token_is_not_configured(self):
+        """The vendor's own errors are not the store's: a missing token stays a missing token.
+
+        ``VendorNotConfiguredError`` is a ``ValueError``, so a wrapper around
+        the vendor call would turn "the token is not set" into "the vendor
+        could not answer" -- and the router would skip the next vendor,
+        calling a configuration problem a data problem.
+        """
+        transport = _Transport([_payload(["trade_date"], [])])
+        client = tushare_client.TushareClient()
+        client._post = transport
+
+        with mock.patch.dict(os.environ, {"TUSHARE_TOKEN": ""}):
+            with self.assertRaises(VendorNotConfiguredError):
+                client.call_stored("daily", self._window("20240101", "20240110"),
+                                   tushare_store.SPECS["daily"], self.CODE)
+
+        self.assertEqual(transport.calls, [], "nothing was requested")
+
     def test_the_headline_window_is_fetched_once_and_read_from_the_store_afterwards(self):
         """The headline feed allows 40 calls a day: the second run must not spend one.
 
