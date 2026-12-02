@@ -156,6 +156,52 @@ class TushareMacro(unittest.TestCase):
         self.assertIn("2025-11-15", text, "and so is the day it was published")
         self.assertIn("publication", text.lower())
 
+    def test_the_quarterly_lag_is_twenty_days(self):
+        """A quarter's figures are published weeks after the quarter ends.
+
+        The monthly lag is pinned by the CPI test; the quarterly one is a
+        different number, and a wrong one is weeks of future information.
+        """
+        client, transport = self._client({"cn_gdp": [
+            {"quarter": "2025Q4", "gdp": 1401879.2, "gdp_yoy": 5.0, "pi": 1.0, "pi_yoy": 1.0,
+             "si": 2.0, "si_yoy": 2.0, "ti": 3.0, "ti_yoy": 3.0},
+        ]})
+
+        text = self._macro(client, "gdp", as_of="2026-02-01")
+
+        self.assertIn("2025-12-31", text, "the period is in the table")
+        self.assertIn("2026-01-20", text, "and it was published twenty days after it ended")
+
+    def test_the_daily_lag_is_one_day(self):
+        """The interbank rate for a day is published the next morning."""
+        client, transport = self._client({"shibor": [
+            {"date": "20251128", "on": 1.301, "1w": 1.437, "2w": 1.529, "1m": 1.52,
+             "3m": 1.58, "6m": 1.62, "9m": 1.64, "1y": 1.65},
+        ]})
+
+        text = self._macro(client, "fed_funds_rate", as_of="2025-11-29")
+
+        self.assertIn("2025-11-28", text, "the day is in the table")
+        self.assertIn("2025-11-29", text, "and it was published the next day")
+
+    def test_a_short_answer_confirms_nothing(self):
+        """A truncated answer may have dropped rows, so its range is asked again.
+
+        The macro interfaces have no known row cap today, so the rule is
+        unreachable in production -- which is exactly why it needs a test:
+        nothing else would hold it in place.
+        """
+        client, transport = self._client({"cn_cpi": [_cpi_row("202510", 11.111)]})
+
+        with mock.patch.dict(tushare_client.ROW_CAPS, {"cn_cpi": 1}):
+            self._macro(client, "cpi", as_of="2025-11-30")
+            self.assertEqual(self.store.covered("", "cn_cpi"), [],
+                             "a short answer confirms nothing")
+            asked_before = len(transport.calls)
+            self._macro(client, "cpi", as_of="2025-11-30")
+            self.assertEqual(len(transport.calls), asked_before + 1,
+                             "the range is asked for again")
+
     def test_the_aliases_are_recognised(self):
         """Every alias the engine asks for is answered, one way or the other."""
         for alias, expected in (("money_supply", "cn_m"),

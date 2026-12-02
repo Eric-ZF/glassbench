@@ -227,28 +227,32 @@ class TushareClient:
         """
         start, end = _window_of(api_name, params)
         store = _store()
-        gap = self._store_call(api_name, store.gap, ts_code, spec.name, start, end)
+        gap = self.store_call(api_name, store.gap, ts_code, spec.name, start, end)
         cap: int | None = None
         if gap is not None:
             rows, cap = self.call_capped(
                 api_name, {**params, "start_date": gap[0], "end_date": gap[1]}, fields
             )
             covered = gap if cap is None or spec.keep_short else None
-            self._store_call(api_name, store.merge, ts_code, spec.name, rows,
+            self.store_call(api_name, store.merge, ts_code, spec.name, rows,
                              self._name_of(store, ts_code), covered)
-        rows = self._store_call(api_name, store.read, ts_code, spec.name, start, end)
+        rows = self.store_call(api_name, store.read, ts_code, spec.name, start, end)
         if cap is None and _at_the_cap(api_name, len(rows)):
             # The window holds as many rows as the interface's cap allows, so
             # it may hold more than the desk has.
             cap = ROW_CAPS.get(api_name)
         return rows, cap
 
-    def _store_call(self, api_name: str, call: Callable[..., Any], *args: Any) -> Any:
+    def store_call(self, api_name: str, call: Callable[..., Any], *args: Any) -> Any:
         """The store's answer, or the engine's "the vendor could not answer".
 
         The store raises when it cannot do its part -- a row it cannot place,
         a file it cannot read -- and a bare exception must not leave the
         client: the router knows the engine's error types and nothing else.
+
+        The macro vendor reads and writes the store itself (its interfaces
+        name their dates by period, not by date), and it comes through here
+        so that its errors are the engine's too.
         """
         try:
             return call(*args)

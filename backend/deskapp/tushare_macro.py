@@ -393,16 +393,17 @@ def _series_rows(series: MacroSeries, start: date, as_of: date) -> list[dict]:
     answer confirms nothing, so that range is asked for again.
     """
     store = _store()
+    client = _client()
     start_text = start.strftime("%Y%m%d")
     end_text = as_of.strftime("%Y%m%d")
-    gap = store.gap("", series.dataset, start_text, end_text)
+    gap = client.store_call(series.api_name, store.gap, "", series.dataset, start_text, end_text)
     if gap:
-        rows, cap = _client().call_capped(
+        rows, cap = client.call_capped(
             series.api_name, _request(series, gap[0], gap[1]), fields=series.fields
         )
-        store.merge("", series.dataset, _normalised(series, rows),
-                    covered=gap if cap is None else None)
-    return store.read("", series.dataset, start_text, end_text)
+        client.store_call(series.api_name, store.merge, "", series.dataset,
+                          _normalised(series, rows), None, gap if cap is None else None)
+    return client.store_call(series.api_name, store.read, "", series.dataset, start_text, end_text)
 
 
 def _request(series: MacroSeries, start: str, end: str) -> dict:
@@ -472,8 +473,9 @@ def _render(series: MacroSeries, rows: list[dict], start: date, as_of: date) -> 
         f"- Units: {series.unit}\n"
         f"- Frequency: {series.frequency}\n"
         f"- Window: {start.isoformat()} to {as_of.isoformat()}\n"
-        f"- Publication: a period's figures are published about {series.lag_days} days "
-        f"after the period ends, so a period is shown only once that date has passed\n"
+        f"- Publication: a period's figures are published about {series.lag_days} "
+        f"{'day' if series.lag_days == 1 else 'days'} after the period ends, so a period "
+        f"is shown only once that date has passed\n"
     )
     points = []
     for row in rows:
