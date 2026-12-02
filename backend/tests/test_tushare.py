@@ -2956,6 +2956,125 @@ class TushareNews(unittest.TestCase):
         self.assertEqual(fields, tushare_news.MAJOR_NEWS_FIELDS)
 
 
+class TushareReportsStore(unittest.TestCase):
+    """The broker research reports are kept in the store, one row per forecast quarter."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = tushare_store.TushareStore(root=self.root)
+        patcher = mock.patch.object(tushare_client, "_store", return_value=self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _client(self, batches):
+        """A client whose transport answers with the report rows of each batch.
+
+        The batches are used in order and the last one answers every call
+        after it, so a test can say what the feed holds at one moment and what
+        it holds later.
+        """
+        calls = []
+        pending = [list(batch) for batch in batches]
+
+        def post(api_name, params, fields=""):
+            calls.append((api_name, dict(params), fields))
+            if api_name == "stock_basic":
+                # The ticker's Chinese name, for the directory the rows go to.
+                return _payload(["ts_code", "name"], [[params.get("ts_code"), "贵州茅台"]])
+            batch = pending.pop(0)
+            if not pending:
+                pending.append(batch)
+            asked = [name for name in fields.split(",") if name]
+            window = [row for row in batch
+                      if params["start_date"] <= row["report_date"] <= params["end_date"]]
+            return _payload(asked, [[row.get(name) for name in asked] for row in window])
+
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        return client, calls
+
+    def _news(self, client, symbol="600519.SH", start="2025-11-01", end="2025-11-30"):
+        """The rendered ticker news, with the real client standing in for the network."""
+        with mock.patch.object(tushare_news, "_client", return_value=client):
+            return tushare_news.get_tushare_news(symbol, start, end)
+
+    def test_one_report_with_several_quarters_is_still_one_entry(self):
+        """The store keeps one row per forecast quarter; the answer is still one report.
+
+        A report of 2025-11-30 arrives as its 2027Q4 row and as its 2026Q4
+        row, and the two rows are one report to the analyst.
+        """
+        title = "贵州茅台：新起点，目标理性进取"
+        client, calls = self._client([[
+            _report_rc_row("20251130", title, quarter="2027Q4", eps=76.96),
+            _report_rc_row("20251130", title, quarter="2026Q4", eps=73.49),
+        ]])
+
+        text = self._news(client)
+
+        self.assertEqual(text.count(f"### {title}"), 1, "one report is one entry")
+        self.assertIn("2027Q4", text)
+        self.assertIn("2026Q4", text)
+
+    def test_the_second_run_asks_only_for_the_gap(self):
+        """A window the store holds is not fetched again: only its newest days are.
+
+        The number of calls must not grow with the width of the window: a run
+        that asks for a month of reports and a run that asks for a week of
+        them must cost the same the second time.
+        """
+        client, calls = self._client([[_report_rc_row("20251130", "研报")]])
+
+        self._news(client)
+        self._news(client)
+
+        asked = [params for name, params, _ in calls if name == "report_rc"]
+        self.assertEqual(len(asked), 2, "one call per window")
+        self.assertEqual((asked[0]["start_date"], asked[0]["end_date"]),
+                         ("20251101", "20251130"), "the whole window the first time")
+        self.assertEqual((asked[1]["start_date"], asked[1]["end_date"]),
+                         ("20251126", "20251130"), "the tail of it the second time")
+
+    def test_a_report_published_during_the_day_is_in_the_answer_of_a_later_run(self):
+        """The newest days are fetched again every time.
+
+        A report published during the day must be in the answer of the run
+        that follows it, and the reports of yesterday must still be there.
+        """
+        client, calls = self._client([
+            [_report_rc_row("20251129", "昨天的研报")],
+            [_report_rc_row("20251129", "昨天的研报"), _report_rc_row("20251130", "当天的研报")],
+        ])
+
+        first = self._news(client)
+        second = self._news(client)
+
+        self.assertIn("昨天的研报", first)
+        self.assertNotIn("当天的研报", first, "it had not been published yet")
+        self.assertIn("当天的研报", second, "a report of today is in the later run's answer")
+        self.assertIn("昨天的研报", second, "and the older report is still there")
+
+    def test_the_reports_are_stored_once(self):
+        """The store keys a report by (date, broker, title, quarter).
+
+        The same report fetched twice is one row per forecast quarter, not one
+        row per run.
+        """
+        client, calls = self._client([[
+            _report_rc_row("20251130", "研报", quarter="2026Q4"),
+            _report_rc_row("20251130", "研报", quarter="2027Q4"),
+        ]])
+
+        self._news(client)
+        self._news(client)
+
+        stored = self.store.read("600519.SH", "report_rc")
+        self.assertEqual(len(stored), 2, "one row per forecast quarter, not one per run")
+        self.assertEqual([row["quarter"] for row in stored], ["2026Q4", "2027Q4"])
+
+
 class TushareWiring(unittest.TestCase):
     """The engine must be able to reach the vendor, and a run must be able to ask for it.
 

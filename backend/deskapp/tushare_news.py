@@ -28,14 +28,16 @@ market-wide headline feed). The exchange-announcement interface (``anns_d``)
 and the research-report library that carries the abstracts (``research_report``)
 need separately paid permissions, so this vendor never asks for them.
 
-The headline feed is the one with the tight quota (40 calls a day, 30 an hour,
-20 a minute on this account), so the global feed goes through the desk's local
-store: a window is fetched once, and the rest of the day's runs read it from
-the store without spending a call. The feed keeps only its newest rows, so
-the old end of a window can never be fetched again -- asking for it again is
-a wasted call on the account's tightest quota. The research-report feed is not
-on the store yet -- a report published during the day must still be in a later
-run's answer, and that feed's quota is not the tight one.
+Both feeds go through the desk's local store: what it holds is read from it,
+and only the part it does not hold is asked of the vendor, so a wider window
+does not cost more calls. The headline feed is the one with the tight quota
+(40 calls a day, 30 an hour, 20 a minute on this account), and it keeps only
+its newest rows: the old end of a window can never be fetched again, so
+asking for it again is a wasted call on the account's tightest quota, and the
+rest of the day's runs read the window from the store without spending a call.
+The research-report feed refreshes the newest days of its window every time,
+so a report published during the day is in the answer of the run that follows
+it, and the history it already holds is not fetched again.
 
 **A window that comes back at the feed's row cap is served with a note, not
 refused.** The feed does not say how many rows it dropped, so the answer says
@@ -170,8 +172,9 @@ def _client() -> TushareClient:
     environment when it makes the request, so a client built before the desk
     loaded the token is not stuck without one.
 
-    The research-report feed is not on the store yet: a report published
-    during the day must still be in a later run's answer.
+    The research-report feed is on the store too, and refreshes the newest
+    days of its window every time: a report published during the day is in
+    the answer of the run that follows it.
     """
     global _CLIENT
     if _CLIENT is None:
@@ -188,16 +191,23 @@ def _research_reports(
     interface's row cap, and the rows that come back are filtered on their own
     date again: the answer the API gives is checked, not trusted.
 
+    The reports go through the store: what it holds is read from it, and only
+    the days it does not hold are asked of the vendor. The newest days are
+    fetched again every time, so a report published during the day is in the
+    answer of the run that follows it, and the history is not fetched again.
+
     The second value is the row cap the answer came back at, or None when the
     answer was whole.
     """
-    rows, cap = client.call_capped(
+    rows, cap = client.call_stored(
         "report_rc",
         {
             "ts_code": ts_code,
             "start_date": start.strftime("%Y%m%d"),
             "end_date": as_of.strftime("%Y%m%d"),
         },
+        SPECS["report_rc"],
+        ts_code,
         fields=REPORT_RC_FIELDS,
     )
     visible = [row for row in rows if _in_window(_report_date(row), start, as_of)]
