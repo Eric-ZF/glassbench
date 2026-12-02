@@ -2200,6 +2200,34 @@ class TushareStatementsStore(unittest.TestCase):
         with mock.patch.object(tushare_statements, "_client", return_value=client):
             return tushare_statements.get_tushare_fundamentals(self.CODE, as_of)
 
+    def test_the_statement_window_ends_on_the_as_of_date(self):
+        """The request must not ask for announcements the run date did not know.
+
+        The table stays right even if the window reaches past the as-of date
+        (the store's window read and the vendor's own filter both cut the
+        rows), so nothing about the answer would catch it -- but the request
+        would be asking the vendor for a year of announcements that were not
+        yet published on the run's date.
+        """
+        client, calls = self._client({"income": []})
+
+        with self.assertRaises(NoMarketDataError):
+            self._income(client, as_of="2025-12-01")
+
+        income = [params for api, params, _ in calls if api == "income"]
+        self.assertEqual(len(income), 1)
+        self.assertEqual(income[0]["end_date"], "20251201",
+                         "the window ends on the as-of date")
+        self.assertTrue(income[0]["start_date"] < "20251201",
+                        "the window reaches back for the history")
+
+    def test_the_duplicate_rows_the_vendor_sends_are_dropped(self):
+        """Tushare sends the occasional identical row twice (measured on cashflow)."""
+        row = {"ts_code": self.CODE, "ann_date": "20251030", "end_date": "20250930"}
+
+        self.assertEqual(len(tushare_statements._dedupe([dict(row), dict(row)])), 1,
+                         "the duplicate is dropped")
+
     def test_the_version_the_as_of_date_knew_is_the_one_that_is_served(self):
         """A report restated after the as-of date is a different version.
 

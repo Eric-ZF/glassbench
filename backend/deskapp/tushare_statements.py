@@ -257,8 +257,15 @@ def _announced_periods(
 
 
 def _window_start(as_of: date) -> date:
-    """The start of the window the statements are asked for."""
-    return as_of - timedelta(days=365 * CANDIDATE_YEARS)
+    """The start of the window the statements are asked for.
+
+    Seven years, which is the reach the old candidate-period walk had: it
+    listed the quarter ends of every year from the as-of year down to the
+    seventh year back. A name whose latest report was announced six or
+    seven years ago -- a long suspension, a delisting -- was answered by
+    that walk, so it has to be answered here too.
+    """
+    return as_of - timedelta(days=365 * (CANDIDATE_YEARS + 1))
 
 
 def _wanted_period(end: str, freq: str) -> bool:
@@ -412,9 +419,9 @@ def _render_fundamentals(
             f"announced {announced}, Tushare fina_indicator"
         )
         header.append(
-            "# The reported figures are the version of that report that had been announced\n"
-            "# by then; a report restated afterwards is a different version, kept beside\n"
-            "# the original."
+            f"# The reported figures are the version of that report that had been announced\n"
+            f"# on or before {as_of.isoformat()}; a report restated after that date is a\n"
+            f"# different version, kept beside the original."
         )
         fields.extend(_reported_fields(reported, announced))
     header.append("# Money is in the main currency unit (CNY).")
