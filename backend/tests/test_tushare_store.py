@@ -13,10 +13,13 @@ from __future__ import annotations
 import csv
 import json
 import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
+from deskapp import tushare_store
 from deskapp.tushare_store import SPECS, TushareStore
 
 CODE = "600519.SH"
@@ -46,6 +49,18 @@ def _statement(end_date: str, ann_date: str, revenue: str) -> dict:
     }
 
 
+def _report(report_date: str, report_title: str, quarter: str) -> dict:
+    """One research report row: a report, a broker and one forecast quarter."""
+    return {
+        "ts_code": CODE,
+        "report_date": report_date,
+        "report_title": report_title,
+        "org_name": "招商证券",
+        "quarter": quarter,
+        "eps": "73.49",
+    }
+
+
 class StoreTestCase(unittest.TestCase):
     """A store on a temporary directory, so nothing touches the real one."""
 
@@ -60,6 +75,11 @@ class StoreTestCase(unittest.TestCase):
     def directories(self) -> list[str]:
         """The names of the ticker's directories under the store root."""
         return sorted(p.name for p in self.root.iterdir() if p.is_dir())
+
+    def index(self, dataset: str, ts_code: str = CODE) -> dict:
+        """The index the store wrote for a dataset."""
+        path = self.store.dataset_dir(ts_code) / f"{dataset}.index.json"
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 class Layout(StoreTestCase):
@@ -105,6 +125,27 @@ class Layout(StoreTestCase):
         with self.assertRaises(ValueError):
             self.store.read(CODE, "not_a_dataset")
 
+    def test_a_lookup_changes_nothing(self):
+        self.store.dataset_dir(CODE, NAME)
+
+        self.assertFalse((self.root / "symbols.json").exists(),
+                         "a lookup must not fix the ticker's directory")
+        self.assertEqual(self.directories(), [], "a lookup must not make a directory")
+
+    def test_both_lookups_answer_the_same_directory(self):
+        self.store.merge(CODE, "daily", [_daily("20240102")], name=NAME)
+
+        self.assertEqual(self.store.dataset_dir(CODE), self.store.dataset_dir(CODE, NAME))
+        self.assertEqual(self.store.dataset_dir(CODE), self.store.dataset_dir(CODE, "贵州茅台酒"))
+
+    def test_the_named_lookup_points_at_the_directory_the_rows_land_in(self):
+        directory = self.store.dataset_dir(CODE, NAME)
+
+        self.store.merge(CODE, "daily", [_daily("20240102")], name=NAME)
+
+        self.assertTrue((directory / "daily.csv").exists(),
+                        "the lookup named the directory the rows went to")
+
 
 class Merging(StoreTestCase):
     """What a merge does to the rows it already holds."""
@@ -126,6 +167,18 @@ class Merging(StoreTestCase):
         rows = self.store.read(CODE, "income")
         self.assertEqual(len(rows), 2, "both announcement dates are kept")
         self.assertEqual([row["ann_date"] for row in rows], ["20241025", "20241126"])
+
+    def test_two_forecast_quarters_of_one_report_both_survive(self):
+        title = "贵州茅台：新起点，目标理性进取"
+
+        self.store.merge(CODE, "report_rc", [_report("20251130", title, "2026Q4")])
+
+        self.store.merge(CODE, "report_rc", [_report("20251130", title, "2027Q4")])
+
+        rows = self.store.read(CODE, "report_rc")
+        self.assertEqual(len(rows), 2, "one report is one row per forecast quarter")
+        self.assertEqual([row["quarter"] for row in rows], ["2026Q4", "2027Q4"])
+        self.assertEqual(self.index("report_rc")["rows"], 2, "the index counts both quarters")
 
     def test_the_rows_are_stored_in_date_order(self):
         self.store.merge(CODE, "daily", [_daily("20240103"), _daily("20240101"), _daily("20240102")])
@@ -158,6 +211,84 @@ class Merging(StoreTestCase):
 
         self.assertEqual([row["trade_date"] for row in merged], ["20240102"])
 
+    def test_a_narrower_row_keeps_the_columns_it_does_not_carry(self):
+        wide = {
+            "ts_code": CODE,
+            "trade_date": "20240102",
+            "close": "10.00",
+            "vol": "1234.0",
+            "amount": "5678.0",
+        }
+        narrow = {"ts_code": CODE, "trade_date": "20240102", "close": "11.00"}
+        self.store.merge(CODE, "daily", [wide])
+
+        self.store.merge(CODE, "daily", [narrow])
+
+        rows = self.store.read(CODE, "daily")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["close"], "11.00", "the field the new row carries takes its new value")
+        self.assertEqual(rows[0]["vol"], "1234.0", "a field the new row does not carry keeps its value")
+        self.assertEqual(rows[0]["amount"], "5678.0", "a field the new row does not carry keeps its value")
+        header = (self.store.dataset_dir(CODE) / "daily.csv").read_text(encoding="utf-8")
+        self.assertIn("vol", header.splitlines()[0].split(","), "the column is still in the header")
+        self.assertIn("amount", header.splitlines()[0].split(","), "the column is still in the header")
+
+    def test_the_values_keep_their_types(self):
+        row = {
+            "ts_code": CODE,
+            "trade_date": "20240102",
+            "close": 1450.5,           # a number
+            "ann_date": "20251030",    # text that looks like a number
+            "vol": None,               # a value that is not there
+        }
+        self.store.merge(CODE, "daily", [row])
+
+        stored = self.store.read(CODE, "daily")[0]
+
+        self.assertIsInstance(stored["close"], float, "a number comes back a number")
+        self.assertEqual(stored["close"], 1450.5)
+        self.assertIsInstance(stored["ann_date"], str, "a date the vendor wrote as text stays text")
+        self.assertEqual(stored["ann_date"], "20251030")
+        self.assertIsNone(stored["vol"], "a value that was not there is still not there")
+        types = self.index("daily")["types"]
+        self.assertEqual(types["close"], "float")
+        self.assertEqual(types["ann_date"], "str")
+
+
+class Refusing(StoreTestCase):
+    """Rows the store will not take: nothing is written when it says no."""
+
+    def test_a_row_without_a_key_field_is_refused(self):
+        row = {"ts_code": CODE, "ann_date": "20241025", "revenue": "100"}
+
+        with self.assertRaises(ValueError):
+            self.store.merge(CODE, "income", [row])
+
+        self.assertEqual(self.store.read(CODE, "income"), [], "nothing was stored")
+
+    def test_a_report_row_without_a_forecast_quarter_is_refused(self):
+        row = {
+            "ts_code": CODE,
+            "report_date": "20251130",
+            "report_title": "贵州茅台：新起点",
+            "org_name": "招商证券",
+        }
+
+        with self.assertRaises(ValueError):
+            self.store.merge(CODE, "report_rc", [row])
+
+        self.assertEqual(self.store.read(CODE, "report_rc"), [], "nothing was stored")
+
+    def test_a_row_with_an_unreadable_date_is_refused_and_writes_nothing(self):
+        row = {"ts_code": CODE, "trade_date": "not a day", "close": "10.00"}
+
+        with self.assertRaises(ValueError):
+            self.store.merge(CODE, "daily", [row])
+
+        directory = self.store.dataset_dir(CODE, NAME)
+        self.assertFalse((directory / "daily.csv").exists(), "no rows were written")
+        self.assertFalse((directory / "daily.index.json").exists(), "no index was written")
+
 
 class Coverage(StoreTestCase):
     """The index: which range a dataset covers, and how many rows it holds."""
@@ -170,13 +301,38 @@ class Coverage(StoreTestCase):
     def test_the_index_file_says_what_the_store_holds(self):
         self.store.merge(CODE, "daily", [_daily("20240105"), _daily("20240101")])
 
-        index = json.loads((self.store.dataset_dir(CODE) / "daily.index.json").read_text(encoding="utf-8"))
+        index = self.index("daily")
 
         self.assertEqual(index["covered"], ["20240101", "20240105"])
         self.assertEqual(index["rows"], 2)
 
     def test_nothing_is_covered_before_anything_is_stored(self):
         self.assertIsNone(self.store.covered(CODE, "daily"))
+
+    def test_the_index_row_count_follows_the_file(self):
+        self.store.merge(CODE, "daily", [_daily("20240101"), _daily("20240102")])
+
+        self.store.merge(CODE, "daily", [_daily("20240102", "11.00")])
+
+        self.assertEqual(self.index("daily")["rows"], 2, "a replacement adds no row")
+        self.assertEqual(len(self.store.read(CODE, "daily")), 2)
+
+    def test_the_index_describes_the_file_that_is_on_disk(self):
+        real_replace = tushare_store.replace_file
+
+        def refuse_the_csv(path, write):
+            # What happens on Windows when another reader holds the file open:
+            # the write is skipped and only a warning is logged.
+            if path.name == "daily.csv":
+                return
+            real_replace(path, write)
+
+        with mock.patch.object(tushare_store, "replace_file", refuse_the_csv):
+            self.store.merge(CODE, "daily", [_daily("20240102")], name=NAME)
+
+        self.assertIsNone(self.store.covered(CODE, "daily"),
+                          "the index must not cover rows that are not in the file")
+        self.assertEqual(self.store.read(CODE, "daily"), [], "the rows did not land")
 
 
 class Gap(StoreTestCase):
@@ -222,6 +378,9 @@ class Gap(StoreTestCase):
 
         self.assertEqual(self.store.gap(CODE, "daily", "2024-01-01", "2024-01-10"), ("2024-01-06", "2024-01-10"))
 
+    def test_gap_of_a_window_that_ends_before_it_starts_is_nothing(self):
+        self.assertIsNone(self.store.gap(CODE, "daily", "20240110", "20240101"))
+
 
 class Concurrency(StoreTestCase):
     """Two runs writing the same ticker at once."""
@@ -247,6 +406,36 @@ class Concurrency(StoreTestCase):
         with path.open("r", encoding="utf-8", newline="") as handle:
             self.assertEqual(len(list(csv.DictReader(handle))), 11, "the file still parses")
 
+    def test_two_threads_writing_a_code_for_the_first_time_make_one_directory(self):
+        real_read = tushare_store._read_symbols
+
+        def slow_read(path):
+            # The two runs look the ticker's directory up at the same moment.
+            time.sleep(0.05)
+            return real_read(path)
+
+        start = threading.Barrier(2)
+
+        def merge_rows(name: str, day: str) -> None:
+            start.wait()
+            self.store.merge(CODE, "daily", [_daily(day)], name=name)
+
+        with mock.patch.object(tushare_store, "_read_symbols", slow_read):
+            threads = [
+                threading.Thread(target=merge_rows, args=(name, day))
+                for name, day in ((NAME, "20240101"), ("贵州茅台酒", "20240102"))
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        directories = [name for name in self.directories() if name.startswith(CODE)]
+        self.assertEqual(len(directories), 1, "one code, one directory")
+        rows = self.store.read(CODE, "daily")
+        self.assertEqual([row["trade_date"] for row in rows], ["20240101", "20240102"],
+                         "no row was left in another directory")
+
 
 class Specs(unittest.TestCase):
     """The dataset table the callers use."""
@@ -259,9 +448,14 @@ class Specs(unittest.TestCase):
         self.assertEqual(SPECS["income"].date_field, "ann_date")
         self.assertEqual(SPECS["income"].refresh, "always")
         self.assertEqual(SPECS["fina_indicator"].key, ("end_date", "ann_date"))
-        self.assertEqual(SPECS["report_rc"].key, ("report_date", "org_name", "report_title"))
         self.assertEqual(SPECS["major_news"].key, ("title", "src", "pub_time"))
         self.assertEqual(SPECS["major_news"].date_field, "pub_time")
+
+    def test_a_research_report_is_told_apart_by_its_forecast_quarter(self):
+        # One report is one row per forecast quarter, so the quarter is part
+        # of the key: without it the quarters of a report collapse into one.
+        self.assertEqual(SPECS["report_rc"].key, ("report_date", "org_name", "report_title", "quarter"))
+        self.assertEqual(SPECS["report_rc"].date_field, "report_date")
 
 
 if __name__ == "__main__":

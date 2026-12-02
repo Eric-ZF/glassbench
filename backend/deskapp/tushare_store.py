@@ -10,22 +10,29 @@ accumulated. This store keeps a ticker's data in one place:
     <STORE_ROOT>/symbols.json
 
 The CSV is written to be read: the header is the field names and the rows are
-in date order. The index says which range the dataset covers and how many rows
-it holds, so the caller can work out the gap between what it has and what it
-wants without reading every row.
+in date order. The index says which range the dataset covers, how many rows it
+holds and what type every field has, so the caller can work out the gap
+between what it has and what it wants without reading every row.
 
-Two rules give the store its meaning:
+Four rules give the store its meaning:
 
 * **A row is told apart by the dataset's own key** (see ``SPECS``). A report
   announced twice -- the original and the restatement -- has two keys, so both
   versions stay: a run dated before the restatement reads the figures that
   were knowable then, and a run dated after it reads the corrected ones.
+* **A row that comes back narrower is laid over the one that is there.** A
+  vendor that stops sending a column must not erase that column: the fields
+  the new row carries take their new values, and the fields it does not carry
+  keep the values that were stored.
 * **Only raw data is stored.** The bars are raw and the adjustment factors are
   raw; the adjusted price is worked out per analysis date, because today's
   factor rewrites history.
+* **What comes out is what went in.** A price that came in as a number comes
+  back as a number, a date the vendor wrote as text comes back as text, and a
+  value that was never there comes back as nothing.
 
 The name in a directory is there for the reader's benefit only. The lookup is
-by code, and the first call that knows a name fixes the directory for that
+by code, and the first write that knows a name fixes the directory for that
 code, so a company that is renamed later keeps one directory instead of
 growing a second one.
 
@@ -62,13 +69,26 @@ SYMBOLS_FILE = "symbols.json"
 # and the ones that would otherwise be read as a path.
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+# The types a field's values can have. The index records the type of every
+# field, so a value that goes into the file comes back out as it went in.
+TYPE_STR = "str"
+TYPE_INT = "int"
+TYPE_FLOAT = "float"
+TYPE_BOOL = "bool"
+TYPE_NONE = "none"
+
+# The order the types widen in: a field that holds both a bool and a float is
+# a float field, a field that holds a number and a string is a string field
+# (the text of a number is never read as a number again).
+_TYPE_ORDER = (TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STR)
+
 
 @dataclass(frozen=True)
 class DatasetSpec:
     """What a dataset is: how its rows are told apart, and how fresh they must be.
 
     ``key`` names the fields that make a row unique: a row with a key the
-    dataset already holds replaces it, and a row with a new key is added.
+    dataset already holds is laid over it, and a row with a new key is added.
     ``date_field`` is the field that says when the row belongs to; the covered
     range is computed from it. ``refresh`` says how much of a window the store
     may answer on its own: ``"tail"`` keeps the last ``tail_days`` days of the
@@ -93,7 +113,10 @@ SPECS: dict[str, DatasetSpec] = {
     "cashflow": DatasetSpec("cashflow", ("end_date", "ann_date"), "ann_date", "always"),
     "fina_indicator": DatasetSpec("fina_indicator", ("end_date", "ann_date"), "ann_date", "always"),
     "report_rc": DatasetSpec(
-        "report_rc", ("report_date", "org_name", "report_title"), "report_date", "tail"
+        "report_rc",
+        ("report_date", "org_name", "report_title", "quarter"),
+        "report_date",
+        "tail",
     ),
     "major_news": DatasetSpec("major_news", ("title", "src", "pub_time"), "pub_time", "tail"),
 }
@@ -115,21 +138,15 @@ class TushareStore:
         """The directory a ticker's data is in.
 
         The lookup is by code: the name in the directory is for the reader's
-        benefit only. The first call that knows a name fixes the directory for
-        that code, so a company that is renamed later keeps one directory
-        instead of growing a second one. A blank code is the market-wide data.
+        benefit only. A lookup changes nothing -- it makes no directory and
+        fixes no name -- so it can be called as often as one likes. Once the
+        ticker has been written, both forms answer the same directory; before
+        that, the name says which directory the first write will make.
         """
         code = _code(ts_code)
         if not code:
             return self._root / MARKET_DIR
-        known = self._known_directory(code)
-        if known is not None:
-            return self._root / known
-        if name:
-            directory = f"{_safe(code)}_{_safe(name)}"
-            self._remember(code, directory)
-            return self._root / directory
-        return self._root / _safe(code)
+        return self._root / self._resolve(code, name)
 
     # --- what the store holds ------------------------------------------------
     def covered(self, ts_code: str, dataset: str) -> tuple[str, str] | None:
@@ -144,32 +161,51 @@ class TushareStore:
     def read(self, ts_code: str, dataset: str) -> list[dict]:
         """The rows a ticker has for a dataset, in date order.
 
-        The values are the ones the file holds, so they are the written form of
-        the rows that were merged in.
+        The values are the ones the file holds, with the types they were
+        merged in with: a price that came in as a number is a number again, a
+        date the vendor wrote as text is text again, and a value that was
+        never there is None.
         """
         spec = _spec(dataset)
-        return _read_csv(self.dataset_dir(ts_code) / f"{spec.name}.csv")
+        return _read_dataset(self.dataset_dir(ts_code), spec)
 
     # --- what goes in --------------------------------------------------------
     def merge(self, ts_code: str, dataset: str, rows: list[dict], name: str | None = None) -> list[dict]:
         """Add rows to a dataset and return what the dataset holds afterwards.
 
-        A row whose key the dataset already holds replaces it; a row with a new
-        key is added. The rows are written in date order, and the index is
-        updated with the range the dataset now covers. The write is a
-        read-merge-replace under a lock, so two runs writing the same ticker
-        at once lose nothing and leave a file that still parses.
+        A row whose key the dataset already holds is laid over the one that is
+        there: the fields the new row carries take their new values and the
+        fields it does not carry keep the values that were stored. A row with a
+        new key is added.
+
+        A row that cannot be told apart -- it has no key field, or its date
+        cannot be read -- is refused before anything is written, so a bad row
+        never lands half in the store.
+
+        The write is a read-merge-replace under a lock, so two runs writing
+        the same ticker at once lose nothing and leave a file that still
+        parses. The index is written from what the file holds rather than
+        from what was meant to be written: a write that is refused (a file
+        held open by another reader, on Windows) leaves the index describing
+        the file that really is there, so the rows that did not land are
+        fetched again.
         """
         spec = _spec(dataset)
+        incoming = list(rows)
+        for row in incoming:
+            _row_key(row, spec)   # a row with no key cannot be told apart
+            _row_date(row, spec)  # a row with no day cannot be placed
         directory = self._write_directory(ts_code, name)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{spec.name}.csv"
+        index_path = directory / f"{spec.name}.index.json"
         with locked(path):
-            merged = _merge_rows(_read_csv(path), list(rows), spec)
+            merged = _merge_rows(_read_dataset(directory, spec), incoming, spec)
             if merged:
                 _write_csv(path, merged)
-                _write_index(directory / f"{spec.name}.index.json", merged, spec)
-        return _read_csv(path)
+                if _file_holds(path, merged):
+                    _write_index(index_path, merged, spec)
+            return _read_dataset(directory, spec)
 
     # --- what is missing -----------------------------------------------------
     def gap(self, ts_code: str, dataset: str, start: str, end: str) -> tuple[str, str] | None:
@@ -218,35 +254,42 @@ class TushareStore:
     def _write_directory(self, ts_code: str, name: str | None) -> Path:
         """The directory a write goes to, fixed for that code from now on.
 
-        A write always fixes the directory, so the rows that are stored and the
-        rows that are read back later are in the same place, whatever name the
-        caller knew at the time.
+        The decision is made under the lock that guards the symbols map, so
+        two runs writing the same ticker for the first time cannot make two
+        directories: the second one finds the directory the first one fixed.
         """
         code = _code(ts_code)
         if not code:
             return self._root / MARKET_DIR
-        known = self._known_directory(code)
-        if known is not None:
-            return self._root / known
-        directory = f"{_safe(code)}_{_safe(name)}" if name else _safe(code)
-        self._remember(code, directory)
-        return self._root / directory
-
-    def _known_directory(self, code: str) -> str | None:
-        """The directory a code's data is in, when it is known."""
-        return _read_symbols(self._root / SYMBOLS_FILE).get(code)
-
-    def _remember(self, code: str, directory: str) -> None:
-        """Fix the directory a code's data is in, so a rename cannot make a second one."""
         path = self._root / SYMBOLS_FILE
         self._root.mkdir(parents=True, exist_ok=True)
         with locked(path):
             symbols = _read_symbols(path)
-            symbols[code] = directory
-            replace_file(path, lambda temp: Path(temp).write_text(
-                json.dumps(symbols, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            ))
+            known = symbols.get(code)
+            if known is None:
+                known = _directory_name(code, name)
+                symbols[code] = known
+                replace_file(path, lambda temp: Path(temp).write_text(
+                    json.dumps(symbols, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                ))
+        return self._root / known
+
+    def _resolve(self, code: str, name: str | None) -> str:
+        """The name of the directory a code's data is in.
+
+        The directory that was fixed for the code when it was first written
+        wins; a code that has not been written yet gets the directory its
+        first write will make.
+        """
+        known = self._known_directory(code)
+        if known is not None:
+            return known
+        return _directory_name(code, name)
+
+    def _known_directory(self, code: str) -> str | None:
+        """The directory a code's data is in, when it is known."""
+        return _read_symbols(self._root / SYMBOLS_FILE).get(code)
 
 
 def _spec(dataset: str) -> DatasetSpec:
@@ -269,9 +312,89 @@ def _safe(text: str) -> str:
     return _ILLEGAL.sub("_", str(text).strip()).strip(". ")
 
 
+def _directory_name(code: str, name: str | None) -> str:
+    """The directory a code's data goes in, when none has been fixed for it yet."""
+    return f"{_safe(code)}_{_safe(name)}" if name else _safe(code)
+
+
 def _cell(value: object) -> str:
     """A value as it is written in the CSV: nothing for a value that is not there."""
     return "" if value is None else str(value)
+
+
+def _value_type(value: object) -> str:
+    """The type a value keeps when it goes through the file."""
+    if value is None:
+        return TYPE_NONE
+    if isinstance(value, bool):
+        return TYPE_BOOL
+    if isinstance(value, int):
+        return TYPE_INT
+    if isinstance(value, float):
+        return TYPE_FLOAT
+    return TYPE_STR
+
+
+def _wider(left: str, right: str) -> str:
+    """The type that holds both kinds of value."""
+    return left if _TYPE_ORDER.index(left) >= _TYPE_ORDER.index(right) else right
+
+
+def _types_of(rows: list[dict]) -> tuple[dict[str, str], list[str]]:
+    """The type of every field, and the fields that are missing in some row."""
+    types: dict[str, str] = {}
+    missing: set[str] = set()
+    for row in rows:
+        for field, value in row.items():
+            kind = _value_type(value)
+            if kind == TYPE_NONE:
+                missing.add(field)
+                if field not in types:
+                    types[field] = TYPE_NONE
+                continue
+            known = types.get(field)
+            if known is None or known == TYPE_NONE:
+                types[field] = kind
+            elif known != kind:
+                types[field] = _wider(known, kind)
+    return types, sorted(missing)
+
+
+def _decode(cell: str, kind: str) -> object:
+    """The value a cell holds, in the type its field was written with."""
+    if kind == TYPE_BOOL:
+        return cell == "True"
+    if kind == TYPE_INT:
+        try:
+            return int(cell)
+        except ValueError:
+            return _decode(cell, TYPE_FLOAT)
+    if kind == TYPE_FLOAT:
+        try:
+            return float(cell)
+        except ValueError:
+            return cell
+    return cell
+
+
+def _typed(rows: list[dict], index: dict) -> list[dict]:
+    """The rows of a dataset, with the types the index records."""
+    types = index.get("types")
+    if not isinstance(types, dict):
+        return list(rows)
+    nullable = index.get("nullable")
+    nullable = set(nullable) if isinstance(nullable, list) else set()
+    typed: list[dict] = []
+    for row in rows:
+        values: dict[str, object] = {}
+        for field, cell in row.items():
+            kind = str(types.get(field, TYPE_STR))
+            if cell == "":
+                values[field] = None if kind == TYPE_NONE or field in nullable else ""
+            else:
+                values[field] = _decode(cell, kind)
+        typed.append(values)
+    return typed
 
 
 def _parse_date(value: object) -> date | None:
@@ -299,8 +422,19 @@ def _format(day: date, template: str) -> str:
 
 
 def _row_key(row: dict, spec: DatasetSpec) -> tuple[str, ...]:
-    """The fields that tell a row apart from its neighbours."""
-    return tuple(_cell(row.get(field)) for field in spec.key)
+    """The fields that tell a row apart from its neighbours.
+
+    A row that has none of them cannot be told apart from any other row that
+    has none of them, so it is refused instead of being keyed on an empty
+    string: two such rows would quietly become one.
+    """
+    key: list[str] = []
+    for field in spec.key:
+        value = _cell(row.get(field)).strip()
+        if not value:
+            raise ValueError(f"a {spec.name} row has no {field}: {row!r}")
+        key.append(value)
+    return tuple(key)
 
 
 def _row_date(row: dict, spec: DatasetSpec) -> date:
@@ -312,10 +446,19 @@ def _row_date(row: dict, spec: DatasetSpec) -> date:
 
 
 def _merge_rows(existing: list[dict], new: list[dict], spec: DatasetSpec) -> list[dict]:
-    """The rows of a dataset: the old ones, with the new ones taking their own key."""
+    """The rows of a dataset: the old ones, with the new ones laid over their own key.
+
+    A new row that has the key of a row that is already there is laid over it:
+    the fields it carries take their new values, and the fields it does not
+    carry keep the values that were stored.
+    """
     merged: dict[tuple[str, ...], dict] = {}
-    for row in existing + new:
+    for row in existing:
         merged[_row_key(row, spec)] = row
+    for row in new:
+        key = _row_key(row, spec)
+        stored = merged.get(key)
+        merged[key] = dict(row) if stored is None else {**stored, **row}
     rows = list(merged.values())
     rows.sort(key=lambda row: (_row_date(row, spec), _row_key(row, spec)))
     return rows
@@ -332,7 +475,7 @@ def _fields(rows: list[dict]) -> list[str]:
 
 
 def _read_csv(path: Path) -> list[dict]:
-    """The rows of a dataset file, or none when the file is not there."""
+    """The rows of a dataset file as the file holds them, or none when it is not there."""
     try:
         handle = path.open("r", encoding="utf-8", newline="")
     except OSError:
@@ -341,6 +484,13 @@ def _read_csv(path: Path) -> list[dict]:
         reader = csv.DictReader(handle)
         fields = reader.fieldnames or []
         return [{name: _cell(row.get(name)) for name in fields} for row in reader]
+
+
+def _read_dataset(directory: Path, spec: DatasetSpec) -> list[dict]:
+    """The rows a dataset holds, with the types the index records."""
+    rows = _read_csv(directory / f"{spec.name}.csv")
+    index = _read_index(directory / f"{spec.name}.index.json")
+    return _typed(rows, index)
 
 
 def _write_csv(path: Path, rows: list[dict]) -> None:
@@ -358,6 +508,18 @@ def _write_csv_file(path: Path, fields: list[str], rows: list[dict]) -> None:
             writer.writerow({name: _cell(row.get(name)) for name in fields})
 
 
+def _file_holds(path: Path, rows: list[dict]) -> bool:
+    """Whether the file holds the rows it was given.
+
+    A write can be refused -- the file is held open by another reader, on
+    Windows -- and the index must not describe rows that are not there: a
+    range the store believes it covers is a range it will never fetch again.
+    """
+    fields = _fields(rows)
+    expected = [{field: _cell(row.get(field)) for field in fields} for row in rows]
+    return _read_csv(path) == expected
+
+
 def _read_index(path: Path) -> dict:
     """The index of a dataset, or an empty one when it is not there."""
     try:
@@ -372,11 +534,14 @@ def _read_index(path: Path) -> dict:
 
 
 def _write_index(path: Path, rows: list[dict], spec: DatasetSpec) -> None:
-    """Write the index: the range the dataset covers and how many rows it holds."""
+    """Write the index: the range the dataset covers, how many rows it holds, and the type of every field."""
     days = [_row_date(row, spec) for row in rows]
+    types, nullable = _types_of(rows)
     entry = {
         "covered": [min(days).strftime("%Y%m%d"), max(days).strftime("%Y%m%d")] if days else [],
         "rows": len(rows),
+        "types": types,
+        "nullable": nullable,
     }
     replace_file(path, lambda temp: Path(temp).write_text(
         json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

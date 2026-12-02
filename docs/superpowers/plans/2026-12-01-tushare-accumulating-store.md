@@ -127,7 +127,7 @@ class TushareStore:
 | `daily_basic` | `("trade_date",)` | `trade_date` | tail |
 | `income` / `balancesheet` / `cashflow` | `("end_date", "ann_date")` | `ann_date` | always |
 | `fina_indicator` | `("end_date", "ann_date")` | `ann_date` | always |
-| `report_rc` | `("report_date", "org_name", "report_title")` | `report_date` | tail |
+| `report_rc` | `("report_date", "org_name", "report_title", "quarter")` | `report_date` | tail |
 | `major_news` | `("title", "src", "pub_time")` | `pub_time` | tail |
 
 **要求：**
@@ -222,7 +222,7 @@ git commit -m "Tushare store: accumulate a ticker's data in one place, keyed by 
 
 **要求：**
 - `report_rc` 与 `major_news` 改用 `call_stored`（`refresh="tail"`）
-- 研报按 (研报日, 机构, 标题) 去重；**一份研报多行（每预测期一行）仍按研报聚合渲染**
+- 研报按 (研报日, 机构, 标题, 预测期) 去重；**一份研报多行（每预测期一行）仍按研报聚合渲染**
 - `major_news` 的 800 行上限处理不变（二分窗口 + 说明截断）
 - 个股新闻**不再**取市场头条（Task 6 的评审定的），全局新闻仍取
 
