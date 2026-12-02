@@ -27,7 +27,7 @@ from deskapp import tushare_client, tushare_store  # noqa: E402
 from deskapp.tushare_store import SPECS, TushareStore  # noqa: E402
 
 CODE = "600519.SH"
-WINDOW = {"start_date": "20251101", "end_date": "20251128"}
+WINDOW = {"ts_code": CODE, "start_date": "20251101", "end_date": "20251128"}
 
 
 def main() -> None:
@@ -87,8 +87,10 @@ def main() -> None:
             WINDOW["start_date"], WINDOW["end_date"]
         ):
             print("  第二次只请求了缺口，不是整个窗口 ✓")
+        elif cap is None and not daily_asked:
+            print("  第二次一个请求都没发：整个窗口本地已有 ✓")
         else:
-            print("  第二次仍然请求了整个窗口 ✗")
+            print("  第二次仍然请求了整个窗口（第一段回答是完整的吗？）")
         if store.name_of(CODE):
             print("  目录带股票中文名 ✓")
         else:
