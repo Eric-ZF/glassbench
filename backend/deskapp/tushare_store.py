@@ -158,6 +158,14 @@ SPECS: dict[str, DatasetSpec] = {
         tail_days=0,
         keep_short=True,
     ),
+    # The Chinese macro series: one period is one row, and the date the store
+    # keeps is the end of the period (the macro vendor normalises it there,
+    # because the publication lag is counted from the end).
+    "cn_cpi": DatasetSpec("cn_cpi", ("date",), "date", "tail"),
+    "cn_ppi": DatasetSpec("cn_ppi", ("date",), "date", "tail"),
+    "cn_gdp": DatasetSpec("cn_gdp", ("date",), "date", "tail"),
+    "cn_m": DatasetSpec("cn_m", ("date",), "date", "tail"),
+    "shibor": DatasetSpec("shibor", ("date",), "date", "tail"),
 }
 
 

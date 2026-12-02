@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from .tushare_macro import get_tushare_macro_data
 from .tushare_market import get_tushare_indicators, get_tushare_stock
 from .tushare_news import get_tushare_global_news, get_tushare_news
 from .tushare_snapshot import install_snapshot_substitution
@@ -36,6 +37,7 @@ TUSHARE_METHODS: dict[str, Callable] = {
     "get_income_statement": get_tushare_income_statement,
     "get_news": get_tushare_news,
     "get_global_news": get_tushare_global_news,
+    "get_macro_indicators": get_tushare_macro_data,
 }
 
 
