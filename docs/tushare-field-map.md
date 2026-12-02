@@ -84,7 +84,7 @@ space** (`"<= 20251001"`, `"<= 20251101"`, `"<= 20251231"`) as the value of
 without the space was never sent, so it is **not established** that Tushare
 rejects comparison syntax (§4). Filter client-side either way.
 
-### 1.2 Point-in-time: the value Tushare holds is already the corrected one
+### 1.2 Point-in-time: the vendor holds one version, the desk accumulates them
 
 - For **`income`** each report period came back as **one** row per query —
   20250630 / 20250930 / 20241231, `balancesheet` for 20250930, both when queried
@@ -93,12 +93,27 @@ rejects comparison syntax (§4). Filter client-side either way.
   "one row per period" is not a property of the statements — dedupe every
   statement response before counting or rendering.
 - Every `income` row carried **`update_flag = "1"`**: the value Tushare holds is
-  the **corrected** one. The originally published figures are not recoverable —
-  there is no version history to query and no "as published" snapshot. (The
-  probe sampled `update_flag` on `income` only; `balancesheet` and `cashflow`
-  expose the same field but the probe did not print its value.)
+  the **corrected** one, and **the vendor keeps no version history** — there is
+  no "as published" snapshot to query. (The probe sampled `update_flag` on
+  `income` only; `balancesheet` and `cashflow` expose the same field but the
+  probe did not print its value.)
+- **`report_type=5`** (调整前合并报表) was probed on seven tickers
+  (`backend/tools/tushare_probe_restatement.py`): **six returned no rows at
+  all**, and the one that answered (000858.SZ, two rows) carried **the same
+  numbers as the current version**. The pre-correction version is therefore
+  **not available from the vendor**, and the desk does not ask for it.
 - `ann_date` equalled `f_ann_date` in every observed row, so the final
   announcement date and the first one coincide for this ticker.
+
+**So where do the older versions come from?** From the desk's own store: it
+holds one row per *(report period, announcement date)*, and every fetch brings
+the version that is current **now**. A report restated after an earlier fetch
+leaves the earlier version in the store, and the as-of filter can then pick
+the version that had been announced by that date. The cost is the other side
+of the same coin: a period restated **before this machine ever fetched it**
+is in the store only in its corrected version, whose announcement date is
+after the as-of date — so that period has **no row** in an earlier run's
+table, and the desk does **not** fall back to the corrected version.
 
 Measured `income` figures (元):
 
@@ -118,9 +133,7 @@ Two things follow:
    as of the period end — a position, not a flow — so they are not cumulative
    and nothing is subtracted from them.
 2. **A period announced after the as-of must be filtered out** (`ann_date <=
-   as_of`). The values for periods announced before it are already the
-   retroactively corrected ones, so a point-in-time study can trust the
-   announcement date but not the numbers as they were published. Every figure a
+   as_of`). The filter is on the date, not on the content, and every figure a
    vendor renders must carry its announcement date.
 
 `fina_indicator` also returned a future period in the window query
@@ -424,6 +437,35 @@ columns, §4).
 
 `major_news` carries `title`, `pub_time`, `src` and `url` but no ticker, so it
 is a market-wide feed, and it stops at **800 rows** — the newest ones.
+
+### The Chinese macro interfaces
+
+Measured on 2026-12-02 (`backend/tools/tushare_probe_macro.py`, raw output in
+`docs/tushare-probe/probe8-output.txt`). These are the only Chinese series this
+account can read, and the engine's macro tool asks for the American ones by name,
+so the mapping between them is a table the desk has to keep (§"the mapping" in the
+user guide).
+
+| Interface | Parameters | Rows | Period field | The figure an analyst wants |
+|---|---|---|---|---|
+| `cn_cpi` | `start_m`/`end_m` (`YYYYMM`) | 83 | `month` | `nt_yoy` (全国同比 %) — `nt_val` is an index (上年同月=100), `nt_mom` 环比, `nt_accu` 累计; `town_*`/`cnt_*` are 城市/农村 |
+| `cn_ppi` | `start_m`/`end_m` | 83 | `month` | `ppi_yoy` (同比 %) — 31 columns of 分项 (生产资料/生活资料/采掘…) in YoY, MoM and 累计 |
+| `cn_m` | `start_m`/`end_m` | 83 | `month` | `m2_yoy` (M2 同比 %) — `m2` is the balance in 亿元; `m0_*`/`m1_*` are also there. **There is no `cn_m2` interface** |
+| `cn_gdp` | `start_q`/`end_q` (`YYYYQn`) | 28 | `quarter` | `gdp_yoy` (同比 %) — `gdp` is 当期价 in 亿元, with `pi`/`si`/`ti` (三次产业). **No real (实际价) series** |
+| `shibor` | `start_date`/`end_date` | 20 (business days) | `date` | `on` (隔夜 %) — plus `1w`/`2w`/`1m`/`3m`/`6m`/`9m`/`1y` |
+
+**Not available on this account** (`40101`, no such interface): `cn_unemployment`,
+`cn_industrial_production`, `cn_retail_sales`, `cn_m2`, `cn_cpi_monthly`.
+**Available but not permitted** (`40203`): `yc_cb`, the government-bond yield curve
+— a separate permission, not something points buy — so the Treasury-curve
+indicators have no Chinese counterpart here.
+
+**The finding that matters for point-in-time work: none of these interfaces carries
+a publication date.** The fields are the period and the numbers; there is no "this
+figure was published on the Nth". FRED pins the vintage with
+`realtime_start`/`realtime_end`; there is no equivalent here, so the desk has to
+apply a release lag of its own (monthly +15 days, quarterly +20 days, daily +1 day
+from the end of the period) and say so in the answer.
 
 ---
 
