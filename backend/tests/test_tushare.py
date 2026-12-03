@@ -3342,6 +3342,29 @@ class BacktestVariant(unittest.TestCase):
         """
         self.assertEqual(self._variant(["600519.SH"]), "tushare_cn")
 
+    def test_a_vendor_that_cannot_answer_is_the_desks_message(self):
+        """A vendor failure is an HTTP error with the reason, not a 500.
+
+        The trading calendar is what the grid is made of, so a backtest
+        cannot start without it -- but the caller is told why.
+        """
+        with mock.patch.object(self.api, "weekly_dates",
+                               side_effect=VendorUnavailableError("the quota is spent")):
+            with self.assertRaises(HTTPException) as caught:
+                self.api.create_backtest(self.api.BacktestRequest(
+                    name="t", tickers=["600519.SH"], start="2024-01-05", end="2024-02-02",
+                    budget_usd=1.0))
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertIn("quota", str(caught.exception.detail))
+
+    def test_the_prices_note_says_what_each_path_traded_on(self):
+        """The replay's prices are named per path: an A-share replay is not Yahoo's."""
+        from deskapp import api
+
+        self.assertIn("Tushare", api._prices_note(["600519.SH"]))
+        self.assertIn("store", api._prices_note(["600519.SH"]))
+        self.assertIn("Yahoo", api._prices_note(["AAPL"]))
+
     def test_a_backtest_on_the_yahoo_shanghai_spelling_takes_the_tushare_path(self):
         self.assertEqual(self._variant(["600519.SS"]), "tushare_cn")
 
@@ -3491,6 +3514,9 @@ class TushareReplay(unittest.TestCase):
             open_ = 0 if iso.weekday() >= 5 or chinese_new_year else 1
             calendar.append({"exchange": "SSE", "cal_date": day, "is_open": open_,
                              "pretrade_date": day})
+        # Another exchange in the same store: its rows are not this calendar's.
+        calendar.append({"exchange": "SZSE", "cal_date": "20240214", "is_open": 1,
+                         "pretrade_date": "20240213"})
         client, calls = self._client({"trade_cal": calendar})
 
         with mock.patch.object(simulate, "_CLIENT", client):
@@ -3520,6 +3546,60 @@ class TushareReplay(unittest.TestCase):
         with mock.patch.object(simulate, "_CLIENT", client):
             with self.assertRaises(ValueError) as caught:
                 simulate.load_bars(self.CODE, "20240101", basis="20240108")
+
+        self.assertIn("factor", str(caught.exception).lower())
+
+    def test_the_vendor_is_asked_for_dates_the_way_it_answers_them(self):
+        """The vendor's dates are written YYYYMMDD, like every other call in the desk.
+
+        An ISO date is not refused: the interface answers ``code=0`` with no
+        rows, so the replay would say "no bars" and the real reason -- the
+        spelling -- would be hidden behind an empty answer.
+        """
+        bars, factors = self._bars()
+        client, calls = self._client({"daily": bars, "adj_factor": factors})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            simulate.load_bars(self.CODE, "2024-01-01", basis="2024-01-08")
+
+        for name in ("daily", "adj_factor"):
+            asked = [params for api, params, _ in calls if api == name]
+            self.assertTrue(asked, f"{name} was asked for")
+            for params in asked:
+                self.assertRegex(params["start_date"], r"^\d{8}$", params)
+                self.assertRegex(params["end_date"], r"^\d{8}$", params)
+
+    def test_the_calendar_is_asked_for_one_exchange(self):
+        """One exchange, one calendar: the request says which."""
+        days = [f"202402{day:02d}" for day in range(1, 30)]
+        calendar = [{"exchange": "SSE", "cal_date": day, "is_open": 1, "pretrade_date": day}
+                    for day in days]
+        client, calls = self._client({"trade_cal": calendar})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            backtest.weekly_dates("2024-02-01", "2024-02-29", a_share=True)
+
+        asked = [params for name, params, _ in calls if name == "trade_cal"]
+        self.assertEqual(asked[0]["exchange"], "SSE")
+        self.assertRegex(asked[0]["start_date"], r"^\d{8}$", asked[0])
+
+    def test_a_decision_before_the_first_factor_is_refused(self):
+        """A decision with no factor to sit on is an error, not a silent 1.0.
+
+        A factor of one would put the entry on a scale of its own, and the
+        replay would trade it against a series on another -- the bug this
+        whole path is about.
+        """
+        bars = [_bar("20240103", 100.0), _bar("20240108", 100.0)]
+        factors = [_factor("20240108", 1.25)]  # the first factor is on the last day
+        client, calls = self._client({"daily": bars, "adj_factor": factors})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            with self.assertRaises(ValueError) as caught:
+                simulate.run_ticker(self.CODE, [
+                    simulate.Decision("2024-01-03", "Buy", "run-1", entry=100.0),
+                    simulate.Decision("2024-01-08", "Hold", "run-2"),
+                ], 10)
 
         self.assertIn("factor", str(caught.exception).lower())
 

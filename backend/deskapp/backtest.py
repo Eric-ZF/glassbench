@@ -55,6 +55,8 @@ def _weekly_dates_a_share(start: str, end: str) -> list[str]:
     rows = a_share_trading_days(start, _next_day(end))
     days = []
     for row in rows:
+        if str(row.get("exchange") or "") != "SSE":
+            continue
         if int(row.get("is_open") or 0) != 1:
             continue
         day = datetime.strptime(str(row["cal_date"]), "%Y%m%d").date()

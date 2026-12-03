@@ -20,6 +20,8 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from tradingagents.dataflows.errors import VendorError
+
 from . import __version__, adapter, aihf, brokers, vibe, vibe_import
 from .events import TERMINAL_EVENTS, EventBus
 from .keys import key_status, load_keys
@@ -423,6 +425,10 @@ def create_backtest(req: BacktestRequest):
         grid = weekly_dates(req.start, req.end, a_share=variant == TUSHARE_VARIANT)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    except VendorError as exc:
+        # The vendor could not answer: the calendar is what the grid is made of,
+        # so the backtest cannot start. Say so, with the vendor's own reason.
+        raise HTTPException(502, f"The trading calendar could not be fetched: {exc}")
     dates = sample_evenly(grid, req.sample) if req.sample else grid
     return backtests.create(req.name, req.tickers, dates, req.analysts, req.depth, req.deep_model, req.quick_model,
                             req.budget_usd, grid={"frequency": "weekly", "start": req.start, "end": req.end,
@@ -492,6 +498,20 @@ def compare_variants(bt_id: str, cost_bps: float = 10):
     return {"backtest_id": bt_id, "cost_bps": cost_bps, "variants": rows}
 
 
+def _prices_note(tickers: list[str]) -> str:
+    """What the replay traded on, said per path.
+
+    An A-share replay runs on the store's raw bars and raw adjustment
+    factors, put on one basis -- the as-of basis of the backtest's last
+    decision date. A US replay runs on Yahoo's adjusted series, which is on
+    today's factors.
+    """
+    if any(_is_a_share(ticker) for ticker in tickers):
+        return ("Tushare daily bars and adjustment factors from the local store, on the as-of basis "
+                "of the backtest's last decision date")
+    return "Yahoo daily, adjusted for splits and dividends (same basis as the engine)"
+
+
 @app.get("/api/backtests/{bt_id}/results")
 def backtest_results(bt_id: str, cost_bps: float = 10):
     """Positions, returns, benchmarks and placebo from the saved decisions. Free: replays stored ratings only."""
@@ -518,16 +538,24 @@ def backtest_results(bt_id: str, cost_bps: float = 10):
             tickers.append(sim.run_ticker(ticker, decisions, cost_bps))
         except ValueError as exc:
             raise HTTPException(502, str(exc))
+        except VendorError as exc:
+            # The vendor could not answer: the prices are what the replay
+            # trades on, so there is nothing to replay.
+            raise HTTPException(502, f"The prices could not be fetched: {exc}")
     if not tickers:
         raise HTTPException(409, "No finished decisions to replay yet")
     combined = sim.combine(tickers) if len(tickers) > 1 else None
     for t in tickers:
         t.pop("placebo_curves", None)
+    # The prices the replay traded on, said per path: an A-share replay runs on
+    # the store's raw bars and raw factors, put on one basis; a US replay runs
+    # on Yahoo's adjusted series.
+    prices = _prices_note(detail["config"]["tickers"])
     result = {
         "backtest_id": bt_id, "name": detail["name"], "config": detail["config"], "spent_usd": detail["spent_usd"],
         "tickers": tickers, "combined": combined,
         "assumptions": {"cost_bps": cost_bps, "fill": "next session open", "cash_return": 0.0, "hold_add": sim.HOLD_ADD,
-                        "prices": "Yahoo daily, adjusted for splits and dividends (same basis as the engine)",
+                        "prices": prices,
                         "placebo_sims": sim.PLACEBO_SIMS, "ma": [sim.MA_FAST, sim.MA_SLOW], "risk_free": 0.0},
     }
     if len(_results_cache) >= 12:

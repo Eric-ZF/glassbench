@@ -148,11 +148,28 @@ STORED_FIELDS = {
 }
 
 
+def _compact(day: str) -> str:
+    """A day the way the vendor writes it: ``YYYYMMDD``.
+
+    Every Tushare call in the desk sends its dates that way. The interface
+    does not refuse an ISO date -- it answers ``code=0`` with no rows, which
+    hides the real reason behind an empty answer.
+    """
+    text = str(day).strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return text[:4] + text[5:7] + text[8:10]
+    return text
+
+
 def _stored_rows(api_name: str, ts_code: str, start: str, end: str) -> list[dict]:
     """The rows of a window, from the store: what it holds, and what it fetches."""
-    params = {"start_date": start, "end_date": end}
+    params = {"start_date": _compact(start), "end_date": _compact(end)}
     if ts_code:
         params["ts_code"] = ts_code
+    if api_name == "trade_cal":
+        # One exchange, one calendar: Shanghai and Shenzhen close on the same
+        # days, and the request says which one the rows are about.
+        params["exchange"] = "SSE"
     rows, _ = _client().call_stored(
         api_name,
         params,
