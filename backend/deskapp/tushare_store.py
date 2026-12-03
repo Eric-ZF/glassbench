@@ -166,6 +166,9 @@ SPECS: dict[str, DatasetSpec] = {
     "cn_gdp": DatasetSpec("cn_gdp", ("date",), "date", "tail"),
     "cn_m": DatasetSpec("cn_m", ("date",), "date", "tail"),
     "shibor": DatasetSpec("shibor", ("date",), "date", "tail"),
+    # The Chinese trading calendar: one row per exchange per calendar day.
+    # Shanghai and Shenzhen close on the same days, so one calendar serves both.
+    "trade_cal": DatasetSpec("trade_cal", ("exchange", "cal_date"), "cal_date", "always"),
 }
 
 

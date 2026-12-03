@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime
 
 from .runner import RunManager
 from .settings import ANALYST_KEYS, engine_version
@@ -24,14 +24,43 @@ FALLBACK_COST_PER_RUN = {1: 0.030, 2: 0.040, 3: 0.052, 4: 0.062}
 MAX_ATTEMPTS = 2  # a failed run is retried once, then left flagged as failed (never treated as a Hold)
 
 
-def weekly_dates(start: str, end: str, calendar_ticker: str = "SPY") -> list[str]:
-    """Last trading day of each week between start and end, from the exchange's actual trading days."""
+def weekly_dates(start: str, end: str, calendar_ticker: str = "SPY", a_share: bool = False) -> list[str]:
+    """Last trading day of each week between start and end, from the exchange's actual trading days.
+
+    An A-share backtest uses the Chinese trading calendar: a date the market was
+    closed has no prices, and the run for it would fail.
+    """
+    if a_share:
+        return _weekly_dates_a_share(start, end)
+
     import yfinance as yf
 
     hist = yf.Ticker(calendar_ticker).history(start=start, end=_next_day(end), auto_adjust=False)
     if hist.empty:
         raise ValueError(f"No trading days found between {start} and {end}")
     days = [d.date() for d in hist.index]
+    last_of_week: dict[tuple[int, int], date] = {}
+    for d in days:
+        last_of_week[d.isocalendar()[:2]] = d
+    today = date.today()
+    # Drop a week still in progress (Monday to Friday): its last trading day is not known yet.
+    in_progress = today.isocalendar()[:2] if today.weekday() < 5 else None
+    return [d.isoformat() for key, d in sorted(last_of_week.items()) if key != in_progress and d < today]
+
+
+def _weekly_dates_a_share(start: str, end: str) -> list[str]:
+    """Last open day of each week, from the Chinese trading calendar."""
+    from .simulate import a_share_trading_days
+
+    rows = a_share_trading_days(start, _next_day(end))
+    days = []
+    for row in rows:
+        if int(row.get("is_open") or 0) != 1:
+            continue
+        day = datetime.strptime(str(row["cal_date"]), "%Y%m%d").date()
+        days.append(day)
+    if not days:
+        raise ValueError(f"No trading days found between {start} and {end}")
     last_of_week: dict[tuple[int, int], date] = {}
     for d in days:
         last_of_week[d.isocalendar()[:2]] = d

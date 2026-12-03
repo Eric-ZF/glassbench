@@ -27,6 +27,10 @@ from datetime import date, timedelta
 import numpy as np
 
 from .settings import DATA_DIR
+from .tushare_client import TushareClient
+from .tushare_market import ADJ_FACTOR_FIELDS, DAILY_FIELDS
+from .tushare_store import SPECS
+from .tushare_symbols import is_a_share, tushare_symbol
 
 PRICES_DIR = DATA_DIR / "prices"
 RATING_TARGET = {"Buy": 1.0, "Overweight": 0.5, "Underweight": 0.0, "Sell": 0.0}
@@ -64,8 +68,27 @@ def _price_lock(path) -> "threading.Lock":
         return _PRICE_LOCKS.setdefault(str(path), threading.Lock())
 
 
-def load_bars(ticker: str, start: str) -> Bars:
-    """Daily OHLC from Yahoo, adjusted like the engine's own price tools, cached once per day."""
+def load_bars(ticker: str, start: str, basis: str | None = None) -> Bars:
+    """Daily OHLC for the replay.
+
+    An A-share ticker's bars come from the local store -- the raw bars and the
+    raw adjustment factors -- restored to one basis: the as-of basis of the
+    backtest's last decision date. Yahoo's series is adjusted with today's
+    factors, so it is not the price the analysts saw on the day they decided,
+    and the US path is left as it is.
+
+    ``basis`` is the date the series is put on: the caller knows it (it is the
+    last decision's date) and the prices in the decisions have to be moved onto
+    the same basis.
+    """
+    if is_a_share(ticker):
+        if basis is None:
+            raise ValueError(
+                f"The A-share replay of {ticker} needs a basis date: "
+                "the last decision's date"
+            )
+        return _a_share_series(ticker, start, basis)[0]
+
     import pandas as pd
     import yfinance as yf
 
@@ -94,6 +117,141 @@ def load_bars(ticker: str, start: str) -> Bars:
     df = df.dropna()
     return Bars(list(df.index.astype(str)), df["Open"].to_numpy(float), df["High"].to_numpy(float),
                 df["Low"].to_numpy(float), df["Close"].to_numpy(float))
+
+
+# --- the A-share series ----------------------------------------------------------------
+# The bars of an A-share come from the local store: the raw bars and the raw adjustment
+# factors, restored to one basis. Yahoo's series is adjusted with today's factors, so it is
+# not the price the analysts saw on the day they decided -- the US path is left as it is.
+_CLIENT: TushareClient | None = None
+
+
+def _client() -> TushareClient:
+    """The client the A-share replay fetches with.
+
+    One client, not one per call: the client paces the calls against the
+    account's limit, and a client built per call paces nothing.
+    """
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = TushareClient()
+    return _CLIENT
+
+
+# The columns the replay reads from each interface. Asking for them pins the
+# answer's shape: the client turns a response that is missing one into an error
+# rather than a row with a hole in it.
+STORED_FIELDS = {
+    "daily": DAILY_FIELDS,
+    "adj_factor": ADJ_FACTOR_FIELDS,
+    "trade_cal": "exchange,cal_date,is_open,pretrade_date",
+}
+
+
+def _stored_rows(api_name: str, ts_code: str, start: str, end: str) -> list[dict]:
+    """The rows of a window, from the store: what it holds, and what it fetches."""
+    params = {"start_date": start, "end_date": end}
+    if ts_code:
+        params["ts_code"] = ts_code
+    rows, _ = _client().call_stored(
+        api_name,
+        params,
+        SPECS[api_name],
+        ts_code,
+        fields=STORED_FIELDS[api_name],
+    )
+    return rows
+
+
+def a_share_trading_days(start: str, end: str) -> list[dict]:
+    """The Chinese trading calendar, from the local store.
+
+    One calendar serves both exchanges: Shanghai and Shenzhen close on the
+    same days.
+    """
+    return _stored_rows("trade_cal", "", start, end)
+
+
+def _iso(day: str) -> str:
+    """A vendor's day (YYYYMMDD) as the replay's day (YYYY-MM-DD).
+
+    The store keeps the rows as the vendor wrote them, and the replay's dates
+    are ISO -- the decisions' dates are, and the two are compared as strings.
+    """
+    text = str(day).strip()
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return text
+
+
+def _factor_in_force(factors: list[tuple[str, float]], day: str) -> float | None:
+    """The factor in force on a day: the last one published on or before it."""
+    value = None
+    for factor_day, factor in factors:
+        if factor_day > day:
+            break
+        value = factor
+    return value
+
+
+def _a_share_series(ticker: str, start: str, basis: str) -> tuple[Bars, list[tuple[str, float]]]:
+    """The A-share bars of the window on one basis, and the factors they were built from.
+
+    ``adj_B(X) = raw(X) × factor(X) / factor(B)`` -- the price table's own
+    formula, with the base at the backtest's last decision date. The factors
+    are the raw ones the store keeps, so the series is the one the analysts
+    saw rather than one adjusted with today's factors. The as-of day's price
+    is its own raw price, because ``factor(B) / factor(B)`` is one.
+    """
+    ts_code = tushare_symbol(ticker)
+    end = date.today().isoformat()
+    rows = _stored_rows("daily", ts_code, start, end)
+    factors = [(_iso(row["trade_date"]), float(row["adj_factor"]))
+               for row in _stored_rows("adj_factor", ts_code, start, end)]
+    if not rows:
+        raise ValueError(f"No A-share daily bars for {ticker} between {start} and {end}")
+    base = _factor_in_force(factors, basis)
+    if base is None:
+        raise ValueError(f"No A-share adjustment factor for {ticker} on or before {basis}")
+    restored = []
+    for row in rows:
+        day = _iso(row["trade_date"])
+        factor = _factor_in_force(factors, day)
+        if factor is None:
+            continue  # a bar from before the first factor has no basis to sit on
+        scale = factor / base
+        restored.append((day, float(row["open"]) * scale, float(row["high"]) * scale,
+                         float(row["low"]) * scale, float(row["close"]) * scale))
+    if not restored:
+        raise ValueError(f"No A-share daily bars for {ticker} between {start} and {end}")
+    series = Bars([r[0] for r in restored],
+                  *[np.array([r[i] for r in restored], float) for i in (1, 2, 3, 4)])
+    return series, factors
+
+
+def _restate_levels(decisions: list[Decision], factors: list[tuple[str, float]], basis: str) -> list[Decision]:
+    """The decisions' entry and stop, moved onto the basis the replay trades on.
+
+    A trader's entry and stop come from the price table of their own date,
+    which is on that date's as-of basis. The replay's series is on the
+    backtest's basis, so the levels move with it: ``P × factor(d) / factor(B)``.
+    Without that, the levels mode would compare a level and a close that are
+    on two different scales.
+    """
+    base = _factor_in_force(factors, basis)
+    if base is None:
+        raise ValueError(f"No A-share adjustment factor on or before {basis}")
+    restated = []
+    for d in decisions:
+        factor = _factor_in_force(factors, d.date)
+        if factor is None:
+            raise ValueError(f"No A-share adjustment factor on or before {d.date}")
+        scale = factor / base
+        restated.append(Decision(d.date, d.rating, d.run_id,
+                                  None if d.entry is None else d.entry * scale,
+                                  None if d.stop is None else d.stop * scale,
+                                  d.status))
+    return restated
 
 
 # --- decisions ------------------------------------------------------------------------
@@ -362,7 +520,16 @@ def run_ticker(ticker: str, decisions: list[Decision], cost_bps: float, bars: Ba
     decisions = sorted(decisions, key=lambda d: d.date)
     if bars is None:
         first = date.fromisoformat(decisions[0].date)
-        bars = load_bars(ticker, (first - timedelta(days=420)).isoformat())
+        history = (first - timedelta(days=420)).isoformat()
+        if is_a_share(ticker):
+            # The basis is the last decision's date: one basis for the whole
+            # series and for the levels in the decisions, so the two can be
+            # compared with each other.
+            basis = decisions[-1].date
+            bars, factors = _a_share_series(ticker, history, basis)
+            decisions = _restate_levels(decisions, factors, basis)
+        else:
+            bars = load_bars(ticker, history)
     start = bars.index_on_or_before(decisions[0].date)
     dates = bars.dates[start:]
     notes = []

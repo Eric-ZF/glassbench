@@ -45,6 +45,8 @@ from fastapi import HTTPException
 import pandas as pd
 
 from deskapp import (
+    backtest,
+    simulate,
     tushare_client,
     tushare_indicators,
     tushare_market,
@@ -3393,6 +3395,133 @@ class OneClientPerModule(unittest.TestCase):
             tushare_news.get_tushare_news("600519.SH", "2025-11-01", "2025-11-30")
             tushare_news.get_tushare_news("600519.SH", "2025-11-01", "2025-11-30")
         self.assertEqual(client_class.call_count, 1, "the module built one client, not one per call")
+
+
+class TushareReplay(unittest.TestCase):
+    """The A-share replay runs on the prices the analysts saw, on one basis."""
+
+    CODE = "600519.SH"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = tushare_store.TushareStore(root=self.root)
+        patcher = mock.patch.object(tushare_client, "_store", return_value=self.store)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def _client(self, answers):
+        """A client whose transport answers per interface instead of going to Tushare."""
+        calls = []
+
+        def post(api_name, params, fields=""):
+            calls.append((api_name, dict(params), fields))
+            rows = answers.get(api_name, [])
+            asked = [name for name in fields.split(",") if name]
+            return _payload(asked, [[row.get(name) for name in asked] for row in rows])
+
+        client = tushare_client.TushareClient(token="test-token")
+        client._post = post
+        return client, calls
+
+    def _bars(self):
+        """Six trading days of raw bars, and a factor that changes on 2024-01-08."""
+        bars = [_bar(f"2024010{day}", 100.0) for day in (2, 3, 4, 5)]
+        bars += [_bar("20240108", 100.0), _bar("20240109", 100.0)]
+        factors = [_factor("20240102", 1.0), _factor("20240105", 1.0), _factor("20240108", 1.25)]
+        return bars, factors
+
+    def test_a_decision_entry_is_on_the_same_scale_as_the_replay_series(self):
+        """The entry the trader gave and the series the replay trades on are one scale.
+
+        The trader's price comes from the price table of their own date, which
+        is on that date's as-of basis; the replay's series is on the
+        backtest's basis. A factor change between the two would otherwise put
+        the entry and the series on two different scales.
+        """
+        bars, factors = self._bars()
+        client, calls = self._client({"daily": bars, "adj_factor": factors})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            decisions = [
+                # The trader of 2024-01-03 gave the entry that was that day's close.
+                simulate.Decision("2024-01-03", "Buy", "run-1", entry=100.0, stop=90.0),
+                simulate.Decision("2024-01-08", "Hold", "run-2", entry=100.0, stop=90.0),
+            ]
+            result = simulate.run_ticker(self.CODE, decisions, 10)
+
+        closes = dict(zip(result["dates"], result["close"]))
+        # The basis is the last decision's date, 2024-01-08, where the factor is 1.25.
+        self.assertAlmostEqual(closes["2024-01-03"], 80.0, places=4,
+                               msg="the replay's series is on the backtest's basis")
+        self.assertAlmostEqual(result["decisions"][0]["entry"], 80.0, places=4,
+                               msg="the entry is on the same scale as the series")
+        self.assertAlmostEqual(result["decisions"][0]["stop"], 72.0, places=4,
+                               msg="and so is the stop")
+
+    def test_the_a_share_bars_come_from_the_store(self):
+        """The replay's bars are the store's raw bars, not Yahoo's series."""
+        bars, factors = self._bars()
+        client, calls = self._client({"daily": bars, "adj_factor": factors})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            loaded = simulate.load_bars(self.CODE, "20240101", basis="20240108")
+
+        self.assertEqual(loaded.dates,
+                         ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
+                          "2024-01-08", "2024-01-09"])
+        self.assertAlmostEqual(loaded.close[1], 80.0, places=4,
+                               msg="the bars are restored to the basis")
+        self.assertEqual([name for name, _, _ in calls if name != "stock_basic"],
+                         ["daily", "adj_factor"])
+
+    def test_the_a_share_grid_uses_the_chinese_trading_calendar(self):
+        """A Chinese holiday is not a grid date: the run would have no prices for it.
+
+        The Chinese New Year closed the market for a week the US market traded
+        through, so the US calendar would put a date in the grid that has no
+        A-share prices at all.
+        """
+        days = [f"202402{day:02d}" for day in range(1, 30)]
+        calendar = []
+        for day in days:
+            iso = date(2024, 2, int(day[6:]))
+            chinese_new_year = "20240212" <= day <= "20240216"
+            open_ = 0 if iso.weekday() >= 5 or chinese_new_year else 1
+            calendar.append({"exchange": "SSE", "cal_date": day, "is_open": open_,
+                             "pretrade_date": day})
+        client, calls = self._client({"trade_cal": calendar})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            grid = backtest.weekly_dates("2024-02-01", "2024-02-29", a_share=True)
+
+        self.assertNotIn("2024-02-16", grid, "the market was closed that week")
+        self.assertEqual(grid, ["2024-02-02", "2024-02-09", "2024-02-23", "2024-02-29"])
+
+    def test_a_ticker_without_bars_says_so(self):
+        """A missing A-share series is the desk's error, not Yahoo's."""
+        client, calls = self._client({})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            with self.assertRaises(ValueError) as caught:
+                simulate.run_ticker(self.CODE, [simulate.Decision("20240103", "Buy")], 10)
+
+        message = str(caught.exception)
+        self.assertIn(self.CODE, message)
+        self.assertNotIn("yfinance", message.lower())
+        self.assertNotIn("no price data", message.lower())
+
+    def test_a_missing_factor_says_so(self):
+        """A series with no adjustment factor cannot be put on a basis."""
+        bars, _ = self._bars()
+        client, calls = self._client({"daily": bars})
+
+        with mock.patch.object(simulate, "_CLIENT", client):
+            with self.assertRaises(ValueError) as caught:
+                simulate.load_bars(self.CODE, "20240101", basis="20240108")
+
+        self.assertIn("factor", str(caught.exception).lower())
 
 
 if __name__ == "__main__":

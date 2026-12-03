@@ -30,6 +30,7 @@ from .frameworks import frameworks as framework_sheets
 from .variants import VARIANTS
 from .settings import AIHF_DEFAULT_MODEL, AIHF_ENGINE, AIHF_PRIVATE_DIR, ANALYST_KEYS, DB_PATH, FRONTEND_DIST, MODELS, PRICING, PROVIDERS, RUNS_DIR, VT_ENGINE, default_trade_date, engine_build, engine_version
 from .store import TERMINAL_STATUSES, Store
+from .tushare_symbols import A_SHARE_SUFFIXES
 from .tushare_vendor import install_tushare_vendor
 
 store = Store(DB_PATH)
@@ -137,7 +138,7 @@ def list_frameworks():
 # indicators and reports come from the vendor that serves A-share data. The .SS spelling is routed
 # the same way as .SH, because the two name the same instrument: serving one of them from Yahoo
 # and the other from Tushare would hand the analyst two different sets of numbers for one company.
-A_SHARE_SUFFIXES = (".SH", ".SZ", ".SS")
+# The suffixes themselves live with the symbol rules (deskapp/tushare_symbols.py).
 TUSHARE_VARIANT = "tushare_cn"
 
 
@@ -417,7 +418,9 @@ def create_backtest(req: BacktestRequest):
     # backtest costs no request.
     variant = _backtest_variant(req.tickers, req.variant)
     try:
-        grid = weekly_dates(req.start, req.end)
+        # An A-share backtest is gridded on the Chinese trading calendar: a date
+        # the market was closed has no prices, and the run for it would fail.
+        grid = weekly_dates(req.start, req.end, a_share=variant == TUSHARE_VARIANT)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     dates = sample_evenly(grid, req.sample) if req.sample else grid

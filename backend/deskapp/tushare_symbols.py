@@ -18,6 +18,11 @@ from __future__ import annotations
 YAHOO_SHANGHAI_SUFFIX = ".SS"
 TUSHARE_SHANGHAI_SUFFIX = ".SH"
 
+# The suffixes that name an A-share listing: Tushare's own spellings and
+# Yahoo's Shanghai one. A symbol with one of them is served by the A-share
+# path, which is a different data vendor and a different price basis.
+A_SHARE_SUFFIXES = (TUSHARE_SHANGHAI_SUFFIX, ".SZ", YAHOO_SHANGHAI_SUFFIX)
+
 
 def tushare_symbol(raw: str) -> str:
     """Return the Tushare ``ts_code`` for a user-typed symbol."""
@@ -27,3 +32,8 @@ def tushare_symbol(raw: str) -> str:
     if symbol.endswith(YAHOO_SHANGHAI_SUFFIX):
         return symbol[: -len(YAHOO_SHANGHAI_SUFFIX)] + TUSHARE_SHANGHAI_SUFFIX
     return symbol
+
+
+def is_a_share(raw: str) -> bool:
+    """Whether a symbol names an A-share listing."""
+    return isinstance(raw, str) and raw.strip().upper().endswith(A_SHARE_SUFFIXES)
