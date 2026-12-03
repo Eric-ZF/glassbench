@@ -170,6 +170,7 @@ as-of 当天还没公布的期数**不出现在答案里** ✓（那是没有公
 | 文档 | 内容 |
 |---|---|
 | [`tushare-a-share.md`](tushare-a-share.md) | 操作指南（英文）：逐步操作、数字的含义、各种坑 |
+| [`user-guide.md`](user-guide.md) | **使用手册（中文）**：run 与 backtest 的完整用法（这一版） |
 | [`a-share-user-guide.md`](a-share-user-guide.md) | **用户手册（中文）**：怎么用 Glassbench 跑 A 股研究和回测，含回测目前的限制 |
 | [`tushare-field-map.md`](tushare-field-map.md) | 实测契约：每个接口的真实字段、语义、单位、上限 |
 | [`tushare-probe/`](tushare-probe/) | 原始探测输出与脚本 |

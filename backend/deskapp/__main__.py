@@ -20,6 +20,9 @@ def main() -> int:
     run.add_argument("--date", default=None)
     run.add_argument("--analysts", default="market,social,news,fundamentals")
     run.add_argument("--depth", type=int, default=1)
+    run.add_argument("--provider", default="deepseek", help="the provider that serves the models")
+    run.add_argument("--deep-model", default="deepseek-v4-pro", help="the model the two managers call")
+    run.add_argument("--quick-model", default="deepseek-v4-flash", help="the model that reads and debates")
 
     args = parser.parse_args()
     if sys.platform == "win32":
@@ -46,7 +49,7 @@ def main() -> int:
     bus = EventBus(store)
     manager = RunManager(store, bus, workers=1)
     run_id = manager.submit(args.ticker, args.date or default_trade_date(), args.analysts.split(","), args.depth,
-                            "deepseek-v4-pro", "deepseek-v4-flash")
+                            args.deep_model, args.quick_model, provider=args.provider)
     print(f"run {run_id}")
     seen = 0
     done = threading.Event()
