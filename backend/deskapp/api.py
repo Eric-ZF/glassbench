@@ -403,6 +403,7 @@ class BacktestRequest(BaseModel):
     quick_model: str = "deepseek-v4-flash"
     budget_usd: float = Field(gt=0, le=200)
     variant: str = ""
+    provider: str = "deepseek"
 
     _tickers = field_validator("tickers")(RunRequest.clean_tickers.__func__)
     _analysts = field_validator("analysts")(RunRequest.known_analysts.__func__)
@@ -419,6 +420,12 @@ def create_backtest(req: BacktestRequest):
     # variant is settled before the trading calendar is fetched, so a refused
     # backtest costs no request.
     variant = _backtest_variant(req.tickers, req.variant)
+    provider = PROVIDERS.get(req.provider)
+    if provider is None:
+        raise HTTPException(400, f"Unknown provider '{req.provider}'. Choose one of: {', '.join(PROVIDERS)}.")
+    # The key is checked when the batch's runs are submitted, not here: a backtest
+    # is created before it is started, and the run manager is where a missing key
+    # belongs.
     try:
         # An A-share backtest is gridded on the Chinese trading calendar: a date
         # the market was closed has no prices, and the run for it would fail.
@@ -432,7 +439,8 @@ def create_backtest(req: BacktestRequest):
     dates = sample_evenly(grid, req.sample) if req.sample else grid
     return backtests.create(req.name, req.tickers, dates, req.analysts, req.depth, req.deep_model, req.quick_model,
                             req.budget_usd, grid={"frequency": "weekly", "start": req.start, "end": req.end,
-                                                  "grid_size": len(grid), "sample": req.sample}, variant=variant)
+                                                  "grid_size": len(grid), "sample": req.sample}, variant=variant,
+                            provider=req.provider)
 
 
 @app.get("/api/backtests")

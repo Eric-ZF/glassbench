@@ -18,6 +18,7 @@ class FakeRuns:
         self.store, self.cost, self.outcomes = store, cost, list(outcomes or [])
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.submitted: list[tuple[str, str]] = []
+        self.providers: list[str] = []
 
     def submit(self, ticker, trade_date, analysts, depth, deep_model, quick_model, purpose="live", backtest_id=None, memory="shared", variant="", provider="deepseek"):
         run_id = f"run-{len(self.submitted)}-{ticker}-{trade_date}"
@@ -29,6 +30,7 @@ class FakeRuns:
             "engine_version": "test", "purpose": purpose, "backtest_id": backtest_id, "memory": memory, "variant": variant,
         })
         self.submitted.append((ticker, trade_date))
+        self.providers.append(provider)
         return run_id
 
     def cancel(self, run_id):
@@ -61,6 +63,24 @@ class BacktestRules(unittest.TestCase):
         self.assertEqual(len(picked), 4)
         self.assertEqual((picked[0], picked[-1]), ("d00", "d52"))
         self.assertEqual(sample_evenly(grid[:3], 10), grid[:3])
+
+    def test_the_backtest_runs_on_the_provider_it_was_given(self):
+        """A backtest on a provider without a key must not silently use another.
+
+        The backtest used to be hardwired to DeepSeek: on an account that has
+        no DeepSeek key, every backtest was refused before it began.
+        """
+        runs = FakeRuns(self.store)
+        manager = BacktestManager(self.store, runs)
+        manager.estimate_per_run = lambda analysts, depth: 0.04
+        bt = manager.create("t", ["600519.SH"], ["2024-06-07"], ["market"], 1,
+                            "MiniMax-M2.7", "MiniMax-M2.7-highspeed", 1.0,
+                            provider="minimax-cn")
+        manager._stop[bt["id"]] = __import__("threading").Event()
+        manager._loop(bt["id"])
+
+        self.assertEqual(runs.providers, ["minimax-cn"],
+                         "the run went to the provider the backtest named")
 
     def test_runs_all_items_in_date_order_and_tags_them(self):
         runs = FakeRuns(self.store)

@@ -96,13 +96,15 @@ class BacktestManager:
 
     # --- setup -----------------------------------------------------------------
     def create(self, name: str, tickers: list[str], dates: list[str], analysts: list[str], depth: int,
-               deep_model: str, quick_model: str, budget_usd: float, grid: dict | None = None, variant: str = "") -> dict:
+               deep_model: str, quick_model: str, budget_usd: float, grid: dict | None = None, variant: str = "",
+               provider: str = "deepseek") -> dict:
         analysts = [a for a in ANALYST_KEYS if a in analysts]
         bt_id = time.strftime("bt-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         config = {
             "tickers": tickers, "dates": sorted(dates), "analysts": analysts, "depth": depth,
             "deep_model": deep_model, "quick_model": quick_model, "memory": "off",
             "engine": "tradingagents", "engine_version": engine_version(), "grid": grid or {}, "variant": variant,
+            "provider": provider,
         }
         # Chronological order, tickers interleaved within each date.
         items = [{"ticker": t, "date": d, "run_ids": [], "reused": False} for d in config["dates"] for t in tickers]
@@ -198,7 +200,7 @@ class BacktestManager:
                 else:
                     run_id = self.runs.submit(it["ticker"], it["date"], cfg["analysts"], cfg["depth"], cfg["deep_model"],
                                               cfg["quick_model"], purpose="backtest", backtest_id=bt_id, memory="off",
-                                              variant=cfg.get("variant", ""))
+                                              variant=cfg.get("variant", ""), provider=cfg.get("provider", "deepseek"))
                     it["run_ids"].append(run_id)
                 self.store.update_backtest(bt_id, items=items)
         except Exception as exc:

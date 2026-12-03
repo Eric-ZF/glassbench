@@ -199,10 +199,15 @@ curl -X POST http://127.0.0.1:8765/api/backtests \
   "depth": 1,
   "deep_model": "MiniMax-M2.7",
   "quick_model": "MiniMax-M2.7-highspeed",
+  "provider": "minimax-cn",
   "budget_usd": 5.0
 }'
 ```
 
+- **`provider` 选填** ✓：不给就是 `deepseek` ✓。
+  **回测早先是写死 DeepSeek 的** ✓ —— 不配 DeepSeek key 的账号上，**任何标的的回测都建不起来** ✓；
+  现在能选 ✓（名字和 New run 里那个下拉框一样 ✓：`minimax-cn` / `minimax` / `deepseek` / …✓）。
+  key 是在**开跑时**检查的 ✓（建回测时不查 ✓ —— 回测是先建后开的 ✓）。
 - `budget_usd` 是**硬预算** ✓（再跑一次就会超就不再提交 ✓，并在 `note` 里写明
   "花掉多少 / 总额 / 下一次大约多少" ✓）——先算得准再放大 ✓
 - `sample` 可选 ✓：在周网格上均匀取 n 个日期做**试点** ✓（含首尾 ✓，
