@@ -574,8 +574,20 @@ def backtest_results(bt_id: str, cost_bps: float = 10):
 
 @app.post("/api/backtests/{bt_id}/start")
 def start_backtest(bt_id: str):
-    if not any(k["name"] == "DEEPSEEK_API_KEY" and k["present"] for k in key_status()):
-        raise HTTPException(400, "DEEPSEEK_API_KEY is missing from .env.")
+    """Start a batch. The runs go to the provider the batch names.
+
+    The key checked is that provider's: the check used to be DeepSeek's,
+    whatever the batch had been created with, so an account without a
+    DeepSeek key could not start any backtest at all.
+    """
+    bt = store.get_backtest(bt_id)
+    if bt is None:
+        raise HTTPException(404, f"No backtest {bt_id}")
+    provider = PROVIDERS.get((bt.get("config") or {}).get("provider") or "deepseek")
+    if provider is None:
+        raise HTTPException(400, "The backtest names a provider that does not exist.")
+    if provider["key"] and not os.environ.get(provider["key"]):
+        raise HTTPException(400, f"{provider['key']} is missing. Put it in .env at the repository root, then restart Glassbench.")
     return _backtest_action(bt_id, backtests.start)
 
 
