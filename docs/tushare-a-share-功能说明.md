@@ -171,8 +171,10 @@ as-of 当天还没公布的期数**不出现在答案里** ✓（那是没有公
 |---|---|
 | [`tushare-a-share.md`](tushare-a-share.md) | 操作指南（英文）：逐步操作、数字的含义、各种坑 |
 | [`tushare-field-map.md`](tushare-field-map.md) | 实测契约：每个接口的真实字段、语义、单位、上限 |
-| [`tushare-probe/`](tushare-probe/) | 13 份原始探测输出与脚本 |
+| [`tushare-probe/`](tushare-probe/) | 原始探测输出与脚本 |
 | [`tushare-a-share-改造过程.md`](tushare-a-share-改造过程.md) | 改造过程记录 |
+| [`tushare-store-验收记录.md`](tushare-store-验收记录.md) | 累积存储的验收记录：真接口、真 run 的证据，以及没验到的边界 |
 | [`superpowers/specs/2026-12-01-tushare-a-share-design.md`](superpowers/specs/2026-12-01-tushare-a-share-design.md) | 设计文档 |
 | [`superpowers/plans/2026-12-01-tushare-a-share.md`](superpowers/plans/2026-12-01-tushare-a-share.md) | 实施计划（8 个任务） |
-| [`superpowers/specs/2026-12-01-tushare-accumulating-store-design.md`](superpowers/specs/2026-12-01-tushare-accumulating-store-design.md) | 累积存储设计草案（**未实现**） |
+| [`superpowers/specs/2026-12-01-tushare-accumulating-store-design.md`](superpowers/specs/2026-12-01-tushare-accumulating-store-design.md) | 累积存储设计 |
+| [`superpowers/plans/2026-12-01-tushare-accumulating-store.md`](superpowers/plans/2026-12-01-tushare-accumulating-store.md) | 累积存储实施计划（7 个任务） |
