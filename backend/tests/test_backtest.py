@@ -5,6 +5,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from deskapp import backtest as bt_module
 from deskapp.backtest import BacktestManager, sample_evenly
@@ -115,6 +116,108 @@ class BacktestRules(unittest.TestCase):
         self.assertEqual(detail["items"][0]["status"], "failed")
         self.assertEqual(detail["items"][0]["attempts"], 2)
         self.assertIsNone(detail["items"][0]["rating"])
+
+
+class BacktestPreview(unittest.TestCase):
+    """The preview counts what a backtest would run; it creates nothing."""
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        from deskapp import api
+
+        self.api = api
+        self.tmp = tempfile.TemporaryDirectory()
+        scratch = Store(Path(self.tmp.name) / "desk.db")
+        saved = (api.manager, api.backtests, api.bus.loop)
+        self.addCleanup(self._restore, saved)
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.multiple(api, manager=mock.Mock(), backtests=mock.Mock(), store=scratch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        api.backtests.estimate_per_run.return_value = 0.04
+        self.client = TestClient(api.app)
+
+    def _restore(self, saved):
+        self.api.manager, self.api.backtests, self.api.bus.loop = saved
+
+    def _body(self, **over):
+        """A backtest request, the way the form sends it."""
+        body = {
+            "name": "t", "tickers": ["AAPL"], "start": "2024-01-01", "end": "2024-06-30",
+            "analysts": ["market"], "depth": 1, "deep_model": "deep", "quick_model": "quick",
+            "provider": "deepseek", "budget_usd": 5.0,
+        }
+        body.update(over)
+        return body
+
+    def _preview(self, grid, **over):
+        """The preview's answer, with the calendar mocked."""
+        with mock.patch.object(self.api, "weekly_dates", return_value=grid) as calendar:
+            res = self.client.post("/api/backtests/preview", json=self._body(**over))
+        return res, calendar
+
+    def test_the_preview_counts_dates_times_tickers(self):
+        """The preview says how many runs this backtest would make."""
+        grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
+
+        res, _ = self._preview(grid, tickers=["AAPL", "NVDA"])
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["grid_size"], 10)
+        self.assertEqual(data["dates"], 10)
+        self.assertEqual(data["runs"], 20, "ten dates for each of two tickers")
+
+    def test_the_preview_estimates_the_cost(self):
+        """The estimate is what the runs would cost, so a budget can be set from it."""
+        grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
+
+        res, _ = self._preview(grid, tickers=["AAPL", "NVDA"])
+
+        data = res.json()
+        self.assertEqual(data["estimate_per_run_usd"], 0.04)
+        self.assertAlmostEqual(data["estimate_total_usd"], 0.04 * 20)
+
+    def test_the_sample_shortens_the_grid(self):
+        """A pilot runs fewer dates, and the preview says so."""
+        grid = [f"2024-01-{day:02d}" for day in range(1, 21)]
+
+        res, _ = self._preview(grid, sample=4)
+
+        data = res.json()
+        self.assertEqual(data["grid_size"], 20, "the whole grid is still counted")
+        self.assertEqual(data["dates"], 4, "but only the sample would run")
+        self.assertEqual(data["runs"], 4)
+
+    def test_the_preview_creates_nothing(self):
+        """A preview is a count, not a backtest: nothing is built and no run starts."""
+        before = len(self.api.store.list_backtests())
+
+        res, _ = self._preview(["2024-01-05"])
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(self.api.store.list_backtests()), before, "no backtest was created")
+        self.api.backtests.create.assert_not_called()
+
+    def test_an_a_share_preview_uses_the_chinese_calendar(self):
+        """An A-share backtest is gridded on the Chinese trading calendar."""
+        res, calendar = self._preview(["2024-01-05"], tickers=["600519.SH"])
+
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(calendar.call_args.kwargs.get("a_share"),
+                        "the A-share calendar, not the US one")
+
+    def test_a_calendar_the_vendor_cannot_answer_is_the_desks_message(self):
+        """A vendor failure is an HTTP error with the reason, not a 500."""
+        from tradingagents.dataflows.errors import VendorUnavailableError
+
+        with mock.patch.object(self.api, "weekly_dates",
+                               side_effect=VendorUnavailableError("the quota is spent")):
+            res = self.client.post("/api/backtests/preview", json=self._body(tickers=["600519.SH"]))
+
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("quota", res.json()["detail"])
 
 
 if __name__ == "__main__":

@@ -163,9 +163,32 @@ curl -X POST http://127.0.0.1:8765/api/runs -H 'Content-Type: application/json' 
 1. **决策**：在一批日期上真的跑 run ✓（每次都是完整的 run ✓，进 runs 表 ✓，标 `purpose=backtest` ✓）
 2. **回放**：把这些决策变成持仓、成交、成本、收益 ✓（**不调模型** ✓，免费 ✓）
 
-### 3.2 建一个（走接口）
+### 3.2 建一个（页面上建）
 
-界面上的 **Backtests** 页只列已有的 ✓ —— **新建要走接口** ✓：
+界面上的 **Backtests** 页右上角有一个 **New backtest** ✓（还没有回测时，空状态里也有一个 ✓）——
+**在页面上填表就能建** ✓，**不用走接口** ✓。
+
+表里的字段：
+
+| 字段 | 说明 |
+|---|---|
+| Name | 自动生成（`600519.SH · 2024-06-01→2025-11-28` ✓）——改了代码或日期会跟着变 ✓，自己改过就不动了 ✓ |
+| Tickers | 逗号分隔 ✓；A 股写 `.SH`/`.SS` ✓（`variant` 不暴露 ✓，A 股自动选 ✓，和 New run 一致 ✓） |
+| Start / End | 回测覆盖的区间 ✓（默认 start = 一年前 ✓、end = 今天 ✓） |
+| Sample | **可选** ✓：在周网格上均匀取 n 个日期做试点 ✓（含首尾 ✓，**试点跑过的 run 后面能复用** ✓）——第一次强烈建议先试点 ✓ |
+| Analysts / Debate rounds | 和 New run 同一套 ✓；轮数越深越贵 ✓ |
+| Provider · Models | 和 New run 同一套 ✓（回测早先是写死 DeepSeek 的 ✓，现在能选 ✓） |
+| Budget (USD) | **硬预算** ✓：再跑一次就会超就不再提交 ✓，`note` 里写明花掉多少 ✓ |
+
+表的下半部分有一行**预览** ✓：**要跑多少次 run、大概要多少钱** ✓，
+并给一个**建议预算** ✓（预估 × 1.3 ✓，留一点余量 ✓）——
+**预算在建的时候定死、改不了** ✓，所以先看一眼再定 ✓。
+（**你改过预算之后，预览就不再覆盖它** ✓。）
+
+两个按钮：**Create backtest** ✓（建完停在列表 ✓）和 **Create and start** ✓（建完直接开跑 ✓）。
+**表单本身不跑任何回测** ✓ —— 只有点了 "Create and start" 才会开跑 ✓。
+
+**也可以走接口** ✓（脚本化、或者要建变体对比时用 ✓）：
 
 ```bash
 curl -X POST http://127.0.0.1:8765/api/backtests -H 'Content-Type: application/json' -d '{
@@ -341,6 +364,7 @@ curl http://127.0.0.1:8765/api/backtests/<bt_id>
 curl "http://127.0.0.1:8765/api/backtests/<bt_id>/results?cost_bps=10"
 curl "http://127.0.0.1:8765/api/backtests/<bt_id>/compare?cost_bps=10"
 curl -X POST http://127.0.0.1:8765/api/backtests/<bt_id>/start
+curl -X POST http://127.0.0.1:8765/api/backtests/preview -H 'Content-Type: application/json' -d '{...}'   # 只算账，不建东西
 
 # 设置
 curl http://127.0.0.1:8765/api/settings

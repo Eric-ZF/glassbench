@@ -443,6 +443,33 @@ def create_backtest(req: BacktestRequest):
                             provider=req.provider)
 
 
+@app.post("/api/backtests/preview")
+def preview_backtest(req: BacktestRequest):
+    """What this backtest would run: how many dates, how many runs, what it would cost.
+
+    Nothing is created and no run is started: the preview only counts, so a
+    budget can be set before anything is spent. The budget is fixed when the
+    backtest is created and cannot be changed afterwards, so it has to be right
+    the first time.
+    """
+    if req.end <= req.start:
+        raise HTTPException(400, "End date must be after start date")
+    if req.variant not in VARIANTS:
+        raise HTTPException(400, f"Unknown variant '{req.variant}'")
+    variant = _backtest_variant(req.tickers, req.variant)
+    try:
+        grid = weekly_dates(req.start, req.end, a_share=variant == TUSHARE_VARIANT)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except VendorError as exc:
+        raise HTTPException(502, f"The trading calendar could not be fetched: {exc}")
+    dates = sample_evenly(grid, req.sample) if req.sample else grid
+    per_run = backtests.estimate_per_run(req.analysts, req.depth)
+    runs = len(dates) * len(req.tickers)
+    return {"grid_size": len(grid), "dates": len(dates), "runs": runs,
+            "estimate_per_run_usd": per_run, "estimate_total_usd": per_run * runs}
+
+
 @app.get("/api/backtests")
 def list_backtests():
     return {"backtests": [backtests.detail(b["id"]) for b in store.list_backtests()]}

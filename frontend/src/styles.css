@@ -259,6 +259,8 @@ button { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------- dialog */
 .scrim { position: fixed; inset: 0; background: rgba(26, 29, 27, 0.28); display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; z-index: 50; }
 .dialog { width: min(560px, 100%); background: var(--surface); border-radius: 10px; box-shadow: 0 18px 50px rgba(26, 29, 27, 0.18), 0 0 0 1px var(--line); padding: 20px 22px; display: flex; flex-direction: column; gap: 16px; }
+/* The backtest form has more fields than the run form, so it is wider. */
+.dialog-wide { width: min(720px, 100%); }
 .dialog h2 { margin: 0; font-size: 17px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field label, .field .label { font-size: 12px; font-weight: 600; color: var(--ink-2); }

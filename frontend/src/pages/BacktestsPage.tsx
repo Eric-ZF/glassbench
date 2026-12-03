@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { api, type Backtest, type BacktestItem } from "../api";
+import { api, type Backtest, type BacktestCreate, type BacktestItem, type BacktestPreview, type Meta } from "../api";
 import { VARIANT_LABELS, modelLabel, versionLabel } from "../components/RunFilters";
 import { fmtDuration, fmtUsd, ratingColor } from "../format";
 import { StatusCell } from "./RunsPage";
@@ -13,10 +13,19 @@ const BT_STATUS: Record<Backtest["status"], [string, string]> = {
   finished: ["pill-done", "Finished"],
   cancelled: ["pill-bad", "Cancelled"],
 };
+/** The suffixes that name an A-share listing: its backtest runs on the Chinese trading calendar. */
+const A_SHARE = /\.(SH|SZ|SS)$/i;
+
+/** The budget to suggest: the estimate plus a margin, so a price estimate a little off does not stop the run. */
+function suggestedBudget(p: BacktestPreview): number {
+  return Math.max(1, Math.ceil(p.estimate_total_usd * 1.3 * 100) / 100);
+}
 
 export default function BacktestsPage() {
   const [list, setList] = useState<Backtest[]>();
   const [error, setError] = useState<string>();
+  const [meta, setMeta] = useState<Meta>();
+  const [creating, setCreating] = useState(false);
 
   const load = useCallback(() => {
     api.backtests().then(setList).catch((e) => setError(String(e.message ?? e)));
@@ -24,6 +33,7 @@ export default function BacktestsPage() {
 
   useEffect(() => {
     load();
+    api.meta().then(setMeta).catch(() => undefined);
   }, [load]);
 
   const live = list?.some((b) => b.status === "running" || b.counts.running > 0 || b.counts.queued > 0);
@@ -40,15 +50,219 @@ export default function BacktestsPage() {
           <h1>Backtests</h1>
           <span className="subtitle">Agent decisions on past dates, generated under a hard budget cap. Every run is also kept in Runs with its full log.</span>
         </div>
+        <button className="btn btn-primary" onClick={() => setCreating(true)}>New backtest</button>
       </header>
       {error && <div className="error">{error}</div>}
       {list && list.length === 0 && (
         <section className="panel panel-pad">
           <div className="empty">No backtests yet.</div>
+          <button className="btn btn-primary" onClick={() => setCreating(true)}>New backtest</button>
         </section>
       )}
       {list?.map((bt) => <BacktestCard key={bt.id} bt={bt} onChange={load} />)}
+      {creating && meta && <NewBacktestDialog meta={meta} onClose={() => setCreating(false)} onCreated={() => { setCreating(false); load(); }} />}
     </>
+  );
+}
+
+function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: () => void; onCreated: () => void }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10);
+  const [name, setName] = useState("");
+  const [nameSet, setNameSet] = useState(false);
+  const [tickers, setTickers] = useState("");
+  const [start, setStart] = useState(yearAgo);
+  const [end, setEnd] = useState(today);
+  const [sample, setSample] = useState("");
+  const [analysts, setAnalysts] = useState<string[]>(["market", "fundamentals"]);
+  const [depth, setDepth] = useState(1);
+  const providers = meta.providers ?? [{ id: "deepseek", label: "DeepSeek", key: "DEEPSEEK_API_KEY", present: true, quick: meta.models.quick, deep: meta.models.deep }];
+  const [provider, setProvider] = useState(providers[0].id);
+  const prov = providers.find((p) => p.id === provider) ?? providers[0];
+  const [quick, setQuick] = useState(prov.quick[0] ?? "");
+  const [deep, setDeep] = useState(prov.deep[0] ?? "");
+  const [budget, setBudget] = useState("1");
+  const [budgetSet, setBudgetSet] = useState(false);
+  const [preview, setPreview] = useState<BacktestPreview>();
+  const [previewError, setPreviewError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  const list = tickers.split(/[\s,;]+/).map((t) => t.trim().toUpperCase()).filter(Boolean);
+  const aShare = list.some((t) => A_SHARE.test(t));
+  const autoName = `${list[0] ?? "Backtest"} · ${start}→${end}`;
+  const budgetValue = Number(budget);
+  const ready = list.length > 0 && !!start && !!end && start < end && budgetValue > 0 && analysts.length > 0;
+
+  const body = (): BacktestCreate => ({
+    name: nameSet ? name : autoName,
+    tickers: list,
+    start,
+    end,
+    sample: sample && Number(sample) > 0 ? Number(sample) : null,
+    analysts,
+    depth,
+    deep_model: deep.trim(),
+    quick_model: quick.trim(),
+    provider,
+    budget_usd: budgetValue,
+  });
+
+  // The preview is debounced: every keystroke in the dates would otherwise be
+  // a request for the trading calendar.
+  useEffect(() => {
+    if (!ready) {
+      setPreview(undefined);
+      setPreviewError(undefined);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      api.previewBacktest(body()).then((p) => {
+        setPreview(p);
+        setPreviewError(undefined);
+        if (!budgetSet) setBudget(String(suggestedBudget(p)));
+      }).catch((e: any) => {
+        setPreview(undefined);
+        setPreviewError(String(e.message ?? e));
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [ready, tickers, start, end, sample, analysts.join(","), depth, provider, quick, deep, budgetSet]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const create = async (andStart: boolean) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const bt = await api.createBacktest(body());
+      if (andStart) await api.backtestAction(bt.id, "start");
+      onCreated();
+    } catch (e: any) {
+      setError(String(e.message ?? e));
+      setBusy(false);
+    }
+  };
+
+  const blocked = !list.length || start >= end || budgetValue <= 0 || !analysts.length || !quick.trim() || !deep.trim() || (!!prov.key && !prov.present);
+
+  return (
+    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="new-backtest-title">
+        <h2 id="new-backtest-title">New backtest</h2>
+        <div className="field">
+          <label htmlFor="bt-name">Name</label>
+          <input id="bt-name" className="input" value={nameSet ? name : autoName} onChange={(e) => { setName(e.target.value); setNameSet(true); }} />
+          <span className="hint">How the backtest is told apart in the list. Follows the ticker and the dates until you change it.</span>
+        </div>
+        <div className="field">
+          <label htmlFor="bt-tickers">Tickers</label>
+          <input id="bt-tickers" className="input" value={tickers} onChange={(e) => setTickers(e.target.value)} autoFocus placeholder="600519.SH, 000001.SZ" />
+          <span className="hint">{list.length > 1 ? `${list.length} tickers, two at a time` : "Separate several with commas"}</span>
+        </div>
+        <div className="row2">
+          <div className="field">
+            <label htmlFor="bt-start">Start</label>
+            <input id="bt-start" className="input" type="date" value={start} onChange={(e) => setStart(e.target.value)} />
+          </div>
+          <div className="field">
+            <label htmlFor="bt-end">End</label>
+            <input id="bt-end" className="input" type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="bt-sample">Sample (dates)</label>
+          <input id="bt-sample" className="input" type="number" min={1} max={520} value={sample} onChange={(e) => setSample(e.target.value)} placeholder="all of them" />
+          <span className="hint">Empty runs every date on the weekly grid. A pilot is the cheap way to try a setup.</span>
+        </div>
+        <div className="field">
+          <span className="label">Analysts</span>
+          <div className="checks">
+            {(meta.analysts ?? []).map((a) => {
+              const on = analysts.includes(a);
+              return (
+                <button
+                  key={a}
+                  className={`check${on ? " on" : ""}`}
+                  aria-pressed={on}
+                  onClick={() => setAnalysts((cur) => (on ? cur.filter((x) => x !== a) : (meta.analysts ?? []).filter((x) => x === a || cur.includes(x))))}
+                >
+                  {ANALYST_NAMES[a] ?? a}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="row2">
+          <div className="field">
+            <span className="label">Debate rounds</span>
+            <div className="seg">
+              {[1, 2, 3].map((d) => (
+                <button key={d} className={depth === d ? "on" : ""} onClick={() => setDepth(d)}>{d}</button>
+              ))}
+            </div>
+            <span className="hint">More rounds cost more.</span>
+          </div>
+          <div className="field">
+            <label htmlFor="bt-provider">Provider</label>
+            <select id="bt-provider" className="select" value={provider} onChange={(e) => { const p = providers.find((x) => x.id === e.target.value) ?? providers[0]; setProvider(p.id); setQuick(p.quick[0] ?? ""); setDeep(p.deep[0] ?? ""); }}>
+              {providers.map((p) => <option key={p.id} value={p.id}>{p.label}{p.key && !p.present ? " (no key)" : ""}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="bt-quick-model">Models · quick / deep</label>
+          <div style={{ display: "flex", gap: 8 }}>
+            <input id="bt-quick-model" className="input" list="bt-quick-model-ids" value={quick} onChange={(e) => setQuick(e.target.value)} placeholder="quick model id" style={{ flex: 1, minWidth: 0 }} />
+            <datalist id="bt-quick-model-ids">{prov.quick.map((m) => <option key={m} value={m} />)}</datalist>
+            <input className="input" list="bt-deep-model-ids" aria-label="Deep model" value={deep} onChange={(e) => setDeep(e.target.value)} placeholder="deep model id" style={{ flex: 1, minWidth: 0 }} />
+            <datalist id="bt-deep-model-ids">{prov.deep.map((m) => <option key={m} value={m} />)}</datalist>
+          </div>
+          <span className="hint">Any model id your provider serves. The quick model reads and debates, the deep model is called by the two managers.</span>
+        </div>
+        <div className="row2">
+          <div className="field">
+            <label htmlFor="bt-budget">Budget (USD)</label>
+            <input id="bt-budget" className="input" type="number" min={0.01} step={0.01} value={budget} onChange={(e) => { setBudget(e.target.value); setBudgetSet(true); }} />
+            <span className="hint">A hard cap: the backtest stops when it is spent.</span>
+          </div>
+          <div className="field">
+            <span className="label">This backtest would run</span>
+            {preview ? (
+              <>
+                <div className="hint">
+                  {preview.dates} date{preview.dates === 1 ? "" : "s"} × {list.length} ticker{list.length === 1 ? "" : "s"} = {preview.runs} run{preview.runs === 1 ? "" : "s"}, about {fmtUsd(preview.estimate_per_run_usd)} each (the average for this configuration) → about {fmtUsd(preview.estimate_total_usd)}
+                </div>
+                <div className="hint">Suggested budget: {fmtUsd(suggestedBudget(preview))}</div>
+              </>
+            ) : previewError ? (
+              <div className="hint" style={{ color: "var(--warn)" }}>Could not work out the cost: {previewError}</div>
+            ) : (
+              <span className="hint">Fill the fields above and this turns into a cost.</span>
+            )}
+          </div>
+        </div>
+        <p className="muted" style={{ fontSize: 11.5, margin: 0 }}>
+          {aShare ? "An A-share backtest runs on the A-share trading calendar. " : ""}
+          Try a Sample first: the runs a pilot made are reused later, so they are not paid for twice.
+        </p>
+        {error && <div className="error">{error}</div>}
+        <div className="dialog-foot">
+          <span className="muted" style={{ fontSize: 12 }}>
+            Creating a backtest spends nothing. The runs start when you press Start.
+          </span>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
+            <button className="btn" disabled={busy || blocked} onClick={() => create(false)}>Create backtest</button>
+            <button className="btn btn-primary" disabled={busy || blocked} onClick={() => create(true)}>{busy ? "Starting…" : "Create and start"}</button>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 

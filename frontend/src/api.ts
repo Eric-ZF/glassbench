@@ -214,6 +214,29 @@ export type BacktestResults = {
   assumptions: { cost_bps: number; fill: string; cash_return: number; hold_add: number; prices: string; placebo_sims: number; ma: number[]; risk_free: number };
 };
 
+/** What the form sends to create a backtest, and what it sends to price one first. */
+export type BacktestCreate = {
+  name: string;
+  tickers: string[];
+  start: string;
+  end: string;
+  sample?: number | null;
+  analysts: string[];
+  depth: number;
+  deep_model: string;
+  quick_model: string;
+  provider: string;
+  budget_usd: number;
+};
+/** What a backtest would run, and what it would cost. Nothing is created to get it. */
+export type BacktestPreview = {
+  grid_size: number;
+  dates: number;
+  runs: number;
+  estimate_per_run_usd: number;
+  estimate_total_usd: number;
+};
+
 export type FlowNode = { id: string; label: string; kind: "quick" | "deep" | "data" | "rule"; sub?: string };
 export type FlowStage = { id: string; label: string; mode: string; nodes: FlowNode[] };
 export type FlowSpec = { stages: FlowStage[]; edges: [string, string, string?][]; notes: string[] };
@@ -279,4 +302,12 @@ export const api = {
   backtestResults: (id: string, costBps: number) => fetch(`/api/backtests/${id}/results?cost_bps=${costBps}`).then((r) => json<BacktestResults>(r)),
   backtestCompare: (id: string, costBps: number) => fetch(`/api/backtests/${id}/compare?cost_bps=${costBps}`).then((r) => json<VariantCompare>(r)),
   backtestAction: (id: string, action: "start" | "pause" | "cancel") => fetch(`/api/backtests/${id}/${action}`, { method: "POST" }).then((r) => json<Backtest>(r)),
+  createBacktest: (body: BacktestCreate) =>
+    fetch("/api/backtests", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then((r) =>
+      json<Backtest>(r),
+    ),
+  previewBacktest: (body: BacktestCreate) =>
+    fetch("/api/backtests/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then((r) =>
+      json<BacktestPreview>(r),
+    ),
 };
