@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, type Backtest, type BacktestCreate, type BacktestItem, type BacktestPreview, type Meta } from "../api";
 import { VARIANT_LABELS, modelLabel, versionLabel } from "../components/RunFilters";
@@ -25,6 +25,7 @@ export default function BacktestsPage() {
   const [list, setList] = useState<Backtest[]>();
   const [error, setError] = useState<string>();
   const [meta, setMeta] = useState<Meta>();
+  const [metaError, setMetaError] = useState<string>();
   const [creating, setCreating] = useState(false);
 
   const load = useCallback(() => {
@@ -33,7 +34,7 @@ export default function BacktestsPage() {
 
   useEffect(() => {
     load();
-    api.meta().then(setMeta).catch(() => undefined);
+    api.meta().then(setMeta).catch((e) => setMetaError(String(e.message ?? e)));
   }, [load]);
 
   const live = list?.some((b) => b.status === "running" || b.counts.running > 0 || b.counts.queued > 0);
@@ -50,13 +51,18 @@ export default function BacktestsPage() {
           <h1>Backtests</h1>
           <span className="subtitle">Agent decisions on past dates, generated under a hard budget cap. Every run is also kept in Runs with its full log.</span>
         </div>
-        <button className="btn btn-primary" onClick={() => setCreating(true)}>New backtest</button>
+        <button className="btn btn-primary" disabled={!!metaError} onClick={() => setCreating(true)}>New backtest</button>
       </header>
       {error && <div className="error">{error}</div>}
+      {metaError && (
+        <div className="error">
+          The backtest form needs the desk's settings and they could not be read: {metaError}. The rest of the page still works.
+        </div>
+      )}
       {list && list.length === 0 && (
         <section className="panel panel-pad">
           <div className="empty">No backtests yet.</div>
-          <button className="btn btn-primary" onClick={() => setCreating(true)}>New backtest</button>
+          <button className="btn btn-primary" disabled={!!metaError} onClick={() => setCreating(true)}>New backtest</button>
         </section>
       )}
       {list?.map((bt) => <BacktestCard key={bt.id} bt={bt} onChange={load} />)}
@@ -82,11 +88,17 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
   const [quick, setQuick] = useState(prov.quick[0] ?? "");
   const [deep, setDeep] = useState(prov.deep[0] ?? "");
   const [budget, setBudget] = useState("1");
-  const [budgetSet, setBudgetSet] = useState(false);
+  // Whether the user has set the budget themselves. A ref, not a state: the
+  // preview does not depend on it, so typing in the budget box must not send
+  // another preview request.
+  const budgetSet = useRef(false);
   const [preview, setPreview] = useState<BacktestPreview>();
   const [previewError, setPreviewError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // The number of the newest preview request. An answer whose number is not
+  // the current one is stale and must not land.
+  const previewSeq = useRef(0);
 
   const list = tickers.split(/[\s,;]+/).map((t) => t.trim().toUpperCase()).filter(Boolean);
   const aShare = list.some((t) => A_SHARE.test(t));
@@ -116,24 +128,35 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
       setPreviewError(undefined);
       return;
     }
+    const seq = ++previewSeq.current;
     const timer = window.setTimeout(() => {
       api.previewBacktest(body()).then((p) => {
+        // A newer request has been made while this one was in flight: this
+        // answer is about an older window, and the budget it suggests is
+        // about that older window too.
+        if (seq !== previewSeq.current) return;
         setPreview(p);
         setPreviewError(undefined);
-        if (!budgetSet) setBudget(String(suggestedBudget(p)));
+        if (!budgetSet.current) setBudget(String(suggestedBudget(p)));
       }).catch((e: any) => {
+        if (seq !== previewSeq.current) return;
         setPreview(undefined);
         setPreviewError(String(e.message ?? e));
       });
     }, 400);
-    return () => window.clearTimeout(timer);
-  }, [ready, tickers, start, end, sample, analysts.join(","), depth, provider, quick, deep, budgetSet]);
+    return () => {
+      window.clearTimeout(timer);
+      // Whatever is in flight is stale now: a newer request is on its way, or
+      // the dialog is going away. Its answer must not land.
+      previewSeq.current += 1;
+    };
+  }, [ready, tickers, start, end, sample, analysts.join(","), depth, provider, quick, deep]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !busy && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, busy]);
 
   const create = async (andStart: boolean) => {
     setBusy(true);
@@ -148,10 +171,10 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
     }
   };
 
-  const blocked = !list.length || start >= end || budgetValue <= 0 || !analysts.length || !quick.trim() || !deep.trim() || (!!prov.key && !prov.present);
+  const blocked = !list.length || start >= end || budgetValue <= 0 || !analysts.length || !quick.trim() || !deep.trim() || (!!prov.key && !prov.present) || !(nameSet ? name : autoName).trim();
 
   return (
-    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="scrim" onMouseDown={(e) => !busy && e.target === e.currentTarget && onClose()}>
       <div className="dialog dialog-wide" role="dialog" aria-modal="true" aria-labelledby="new-backtest-title">
         <h2 id="new-backtest-title">New backtest</h2>
         <div className="field">
@@ -227,7 +250,7 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
         <div className="row2">
           <div className="field">
             <label htmlFor="bt-budget">Budget (USD)</label>
-            <input id="bt-budget" className="input" type="number" min={0.01} step={0.01} value={budget} onChange={(e) => { setBudget(e.target.value); setBudgetSet(true); }} />
+            <input id="bt-budget" className="input" type="number" min={0.01} step={0.01} value={budget} onChange={(e) => { setBudget(e.target.value); budgetSet.current = true; }} />
             <span className="hint">A hard cap: the backtest stops when it is spent.</span>
           </div>
           <div className="field">
@@ -256,7 +279,7 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
             Creating a backtest spends nothing. The runs start when you press Start.
           </span>
           <div style={{ display: "flex", gap: 8 }}>
-            <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
+            <button className="btn btn-ghost" disabled={busy} onClick={onClose}>Cancel</button>
             <button className="btn" disabled={busy || blocked} onClick={() => create(false)}>Create backtest</button>
             <button className="btn btn-primary" disabled={busy || blocked} onClick={() => create(true)}>{busy ? "Starting…" : "Create and start"}</button>
           </div>
