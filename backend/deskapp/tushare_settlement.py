@@ -33,10 +33,18 @@ from .tushare_symbols import is_a_share, tushare_symbol
 
 log = logging.getLogger("deskapp.tushare_settlement")
 
-# The benchmark an A-share decision is scored against: the CSI 300, the index of
-# the mainland's large caps. The engine's benchmark map has no Chinese suffix,
-# so an A-share decision was scored against SPY -- dollars, the US market.
-TUSHARE_BENCHMARK = "000300.SH"
+# The benchmark an A-share decision is scored against: the CSI 300 **total
+# return** index ("300收益"). The engine's benchmark map has no Chinese
+# suffix, so an A-share decision was scored against SPY -- dollars, the US
+# market -- and the reflection went into the shared memory log.
+#
+# The total-return version and not the price index: the stock's leg is a
+# total-return series (the raw close times the adjustment factor), so a price
+# index as the benchmark would make the excess return look better than it is,
+# by about the index's dividend yield. Measured with a real token on
+# 2026-12-04: both series carry the same 242 trading days of 2024, and the
+# total-return one sits higher (5642 vs 3935 at the end of the year).
+TUSHARE_BENCHMARK = "H00300.CSI"
 
 # The columns each interface is asked for. Asking for them pins the answer's
 # shape, and the client turns a response that is missing one into an error
@@ -77,18 +85,36 @@ def _vendor_date(day: str) -> str:
 def _stored_rows(api_name: str, ts_code: str, start: str, end: str) -> list[dict]:
     """The rows of a window, from the store: what it holds, and what it fetches.
 
-    The index has no ticker of its own, so it is kept in the market directory
-    with the market-wide data. It is not a stock, so its name is never looked
-    up: ``stock_basic`` is the table of stocks, and the index is not in it.
+    The store keeps one file per ticker, and its coverage is per file, so the
+    index is stored under its own code: two indices in one file would share
+    one coverage, and the second one's history would never be fetched.
     """
     rows, _ = _client().call_stored(
         api_name,
         {"ts_code": ts_code, "start_date": _vendor_date(start), "end_date": _vendor_date(end)},
         SPECS[api_name],
-        "" if api_name == "index_daily" else ts_code,
+        ts_code,
         fields=STORED_FIELDS[api_name],
     )
     return rows
+
+
+def _number(row: dict, key: str) -> float:
+    """The number in a row, or the desk's error when the answer cannot be read.
+
+    The store hands back a missing value as None, and reading it as a number
+    would raise a TypeError, which says nothing about what was wrong. The
+    engine catches it and leaves the decision pending; the log has to say which
+    field was empty.
+    """
+    where = row.get("trade_date") or row.get("ts_code")
+    value = row.get(key)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise ValueError(f"No {key} for {where}: the answer has no value")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Unusable {key} for {where}: {value!r}") from exc
 
 
 def _factor_in_force(factors: dict[str, float], day: str) -> float | None:
@@ -126,22 +152,24 @@ def _tushare_closes(symbol: str, start_date: str, end_date: str) -> pd.Series:
     """
     if symbol == TUSHARE_BENCHMARK:
         rows = _stored_rows("index_daily", TUSHARE_BENCHMARK, start_date, end_date)
-        closes = [(row["trade_date"], float(row["close"])) for row in rows
-                  if row["trade_date"] < _vendor_date(end_date)]
+        closes = [(row["trade_date"], _number(row, "close")) for row in rows
+                  if row.get("ts_code") == TUSHARE_BENCHMARK
+                  and row["trade_date"] < _vendor_date(end_date)]
         return _closes_series(closes)
 
     ts_code = tushare_symbol(symbol)
-    factors = {row["trade_date"]: float(row["adj_factor"])
-               for row in _stored_rows("adj_factor", ts_code, start_date, end_date)}
+    factors = {row["trade_date"]: _number(row, "adj_factor")
+               for row in _stored_rows("adj_factor", ts_code, start_date, end_date)
+               if row.get("ts_code") == ts_code}
     closes = []
     for row in _stored_rows("daily", ts_code, start_date, end_date):
         day = row["trade_date"]
-        if day >= _vendor_date(end_date):
+        if row.get("ts_code") != ts_code or day >= _vendor_date(end_date):
             continue
         factor = _factor_in_force(factors, day)
         if factor is None:
             continue  # a bar from before the first factor has no total return to state
-        closes.append((day, float(row["close"]) * factor))
+        closes.append((day, _number(row, "close") * factor))
     return _closes_series(closes)
 
 

@@ -97,9 +97,9 @@ class SettlementSubstitution(unittest.TestCase):
 
     def test_an_a_share_is_scored_against_the_csi_300(self):
         """The engine's benchmark map has no Chinese suffix, so the A-share path names its own."""
-        self.assertEqual(self.engine.resolve_benchmark("600519.SH", {}), "000300.SH")
+        self.assertEqual(self.engine.resolve_benchmark("600519.SH", {}), "H00300.CSI")
         self.assertEqual(self.engine.resolve_benchmark("600519.SH", {"benchmark_map": {".SH": "SPY"}}),
-                         "000300.SH", "the config does not decide the A-share benchmark")
+                         "H00300.CSI", "the config does not decide the A-share benchmark")
 
     def test_a_us_share_keeps_the_engine_benchmark(self):
         """A US ticker is scored against the benchmark the engine picks."""
@@ -148,15 +148,100 @@ class SettlementSubstitution(unittest.TestCase):
     def test_the_index_closes_are_the_index_points(self):
         """An index carries no dividends, so there is nothing to adjust."""
         client, calls = self._client({
-            "index_daily": [{"ts_code": "000300.SH", "trade_date": "20240102", "close": 3500.0}],
+            "index_daily": [{"ts_code": "H00300.CSI", "trade_date": "20240102", "close": 4700.0}],
         })
 
         with mock.patch.object(tushare_settlement, "_CLIENT", client):
-            closes = self.engine.get_closes("000300.SH", "2024-01-01", "2024-01-10")
+            closes = self.engine.get_closes("H00300.CSI", "2024-01-01", "2024-01-10")
 
-        self.assertAlmostEqual(float(closes.iloc[-1]), 3500.0, places=6)
-        self.assertEqual([name for name, _, _ in calls], ["index_daily"],
+        self.assertAlmostEqual(float(closes.iloc[-1]), 4700.0, places=6)
+        self.assertEqual([name for name, _, _ in calls if name != "stock_basic"], ["index_daily"],
                          "the index is not a stock: no adjustment factor is asked for")
+
+    def test_the_benchmark_is_the_total_return_index(self):
+        """The benchmark has to be a total-return index.
+
+        The stock's leg is a total-return series (the raw close times the
+        factor), so a price index as the benchmark would make the excess
+        return look better than it is -- by about the index's dividend yield.
+        """
+        self.assertEqual(tushare_settlement.TUSHARE_BENCHMARK, "H00300.CSI")
+        self.assertEqual(self.engine.resolve_benchmark("600519.SH", {}), "H00300.CSI")
+
+    def test_the_index_is_stored_under_its_own_code(self):
+        """An index has a file of its own, and so a coverage of its own.
+
+        The store's coverage is per file: two indices in one file would share
+        one coverage, and the second one's history would never be fetched.
+        """
+        client, calls = self._client({
+            "index_daily": [{"ts_code": "H00300.CSI", "trade_date": "20240102", "close": 4700.0}],
+        })
+
+        with mock.patch.object(tushare_settlement, "_CLIENT", client):
+            self.engine.get_closes("H00300.CSI", "2024-01-01", "2024-01-10")
+
+        self.assertTrue((self.store.dataset_dir("H00300.CSI") / "index_daily.csv").exists(),
+                        "the index has a file of its own")
+
+    def test_each_index_has_its_own_coverage(self):
+        """Two indices, two coverages: the second one's history is fetched too."""
+        self.store.merge("H00300.CSI", "index_daily",
+                         [{"ts_code": "H00300.CSI", "trade_date": "20240102", "close": 4700.0}],
+                         covered=("20240101", "20240131"))
+        self.store.merge("000905.SH", "index_daily",
+                         [{"ts_code": "000905.SH", "trade_date": "20240102", "close": 5000.0}],
+                         covered=("20240102", "20240102"))
+
+        self.assertEqual(self.store.covered("H00300.CSI", "index_daily"), [("20240101", "20240131")])
+        self.assertEqual(self.store.covered("000905.SH", "index_daily"), [("20240102", "20240102")])
+
+    def test_the_closes_are_the_benchmarks_own_rows(self):
+        """A file that holds two indices answers with one of them.
+
+        Two price levels for the same date would make the benchmark's close a
+        coin toss, and the excess return would be computed across them.
+        """
+        self.store.merge("H00300.CSI", "index_daily", [
+            {"ts_code": "H00300.CSI", "trade_date": "20240102", "close": 4700.0},
+            {"ts_code": "000905.SH", "trade_date": "20240102", "close": 5000.0},
+        ], covered=("20240101", "20240131"))
+        client, _ = self._client({})
+
+        with mock.patch.object(tushare_settlement, "_CLIENT", client):
+            closes = self.engine.get_closes("H00300.CSI", "2024-01-01", "2024-01-10")
+
+        self.assertEqual(len(closes), 1, "one index, one close a day")
+        self.assertAlmostEqual(float(closes.iloc[0]), 4700.0, places=6)
+
+    def test_a_price_with_no_value_is_the_desks_error(self):
+        """A price that came back empty says which field was empty.
+
+        The engine catches it and leaves the decision pending, but the log
+        has to say what was wrong.
+        """
+        client, _ = self._client({
+            "index_daily": [{"ts_code": "H00300.CSI", "trade_date": "20240102", "close": None}],
+        })
+
+        with mock.patch.object(tushare_settlement, "_CLIENT", client):
+            with self.assertRaises(ValueError) as caught:
+                self.engine.get_closes("H00300.CSI", "2024-01-01", "2024-01-10")
+
+        self.assertIn("close", str(caught.exception).lower())
+
+    def test_a_factor_with_no_value_is_the_desks_error(self):
+        """An adjustment factor that came back empty says which field was empty."""
+        client, _ = self._client({
+            "daily": [{"ts_code": "600519.SH", "trade_date": "20240102", "close": 100.0}],
+            "adj_factor": [{"ts_code": "600519.SH", "trade_date": "20240102", "adj_factor": None}],
+        })
+
+        with mock.patch.object(tushare_settlement, "_CLIENT", client):
+            with self.assertRaises(ValueError) as caught:
+                self.engine.get_closes("600519.SH", "2024-01-01", "2024-01-10")
+
+        self.assertIn("adj_factor", str(caught.exception).lower())
 
     def test_the_vendor_installs_the_settlement(self):
         """The vendor's installation puts the settlement in place.

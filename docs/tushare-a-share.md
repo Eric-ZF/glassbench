@@ -417,11 +417,18 @@ the instrument's closes and the benchmark's closes, and writes a reflection
 into the memory log. The shared memory is on by default, so that reflection is
 read by every later run.
 
-**An A-share decision is now scored against the CSI 300 (`000300.SH`)**, on
-**Tushare's** prices: the stock's closes are the store's raw bar times the raw
-adjustment factor (the total-return series Yahoo's `auto_adjust` serves), and
-the benchmark's are the index's points — an index carries no dividends, so
-there is nothing to adjust.
+**An A-share decision is now scored against the CSI 300 total-return index**
+(`300收益`, `H00300.CSI`), on **Tushare's** prices: the stock's closes are the
+store's raw bar times the raw adjustment factor (the total-return series
+Yahoo's `auto_adjust` serves), and the benchmark's are the index's points — an
+index carries no dividends, so there is nothing to adjust.
+
+The benchmark is the **total-return** version of the index, and that is what
+keeps the two legs comparable: the stock's leg is a total-return series, so a
+**price** index as the benchmark would make the excess return look better than
+it is — by about the index's dividend yield (about 2% a year for the CSI 300;
+roughly 0.04% over a five-day window). Both legs are total returns now, so an
+A-share excess return means what a US one means.
 
 Before this it was scored against **SPY**: the engine picks the benchmark by
 the exchange suffix, and its map has no `.SH`, `.SZ` or `.SS`. The reflection
