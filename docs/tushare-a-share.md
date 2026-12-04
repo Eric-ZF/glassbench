@@ -421,7 +421,8 @@ read by every later run.
 (`300收益`, `H00300.CSI`), on **Tushare's** prices: the stock's closes are the
 store's raw bar times the raw adjustment factor (the total-return series
 Yahoo's `auto_adjust` serves), and the benchmark's are the index's points — an
-index carries no dividends, so there is nothing to adjust.
+index has no adjustment factor of its own, and a total-return index's points
+already include the dividends, so there is nothing to adjust.
 
 The benchmark is the **total-return** version of the index, and that is what
 keeps the two legs comparable: the stock's leg is a total-return series, so a
