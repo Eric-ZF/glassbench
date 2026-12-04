@@ -329,6 +329,7 @@ what is already there:
 | `report_rc` | `(report_date, org_name, report_title, quarter)` | `report_date` | tail | 5 days |
 | `major_news` | `(title, src, pub_time)` | `pub_time` | tail | **0 days** |
 | `trade_cal` | `(exchange, cal_date)` | `cal_date` | always | n/a |
+| `index_daily` | `(ts_code, trade_date)` | `trade_date` | tail | 5 days |
 | `cn_cpi`, `cn_ppi`, `cn_gdp`, `cn_m`, `shibor` | `date` | `date` | tail | 5 days |
 
 Three things about that table are worth stating, because they are what the store's
@@ -418,6 +419,44 @@ One row per **calendar** day in the window — the 6-day window 20251120–20251
 came back as 6 rows, so weekends are included and `is_open` must be read
 (`is_open` was 1 on the sampled trading day, `pretrade_date` the day before).
 Exchange codes seen: `SSE`.
+
+### `index_daily`
+
+Measured 2026-12-04, for the A-share memory settlement's benchmark
+(`backend/deskapp/tushare_settlement.py`). One row per trading day; the columns
+requested were `ts_code,trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount`
+and all of them came back.
+
+**The two CSI 300 series are different instruments and only one of them is a
+total return** — this is the trap, and it is why the benchmark is the second:
+
+| `ts_code` | `index_basic` name | `index_daily` |
+|---|---|---|
+| `000300.SH` | 沪深300 — the **price** index | 20 rows in 2025-11 |
+| **`H00300.CSI`** | **300收益** — the **total-return** index | 20 rows in 2025-11 |
+| `H00300.SH` | no such code | **0 rows** |
+
+The total-return level runs far above the price level — 2024 year end **5642.60**
+against **3934.91** — and the gap is the dividends the price index does not carry.
+
+**So the desk benchmarks against `H00300.CSI`**: the stock's leg is the
+total-return series (`raw close × adj_factor`, what Yahoo's `auto_adjust` serves
+on the US path), and a price index beside it would understate the benchmark and
+so **overstate the excess return** by roughly the index's dividend yield.
+
+Two things that cost time to find:
+
+- **`H00300.SH` does not exist** — the total-return index is under the `.CSI`
+  suffix, not `.SH`. A benchmark spelled the obvious way returns zero rows.
+- **`index_basic(market="CSI")` truncates at 8000 rows**, so the CNY total-return
+  index is not visible in the catalogue by name: the 68 entries called 沪深300 in
+  the first page are all currency-hedged variants (CAD/GBP/HKD/USD, with (全)/(净)
+  marking the hedged ones). `H00300.CSI` was found by the code pattern and then
+  confirmed with `index_basic(ts_code="H00300.CSI")`.
+
+An index carries **no adjustment factor** — its points already include whatever
+the index's own methodology adds — so the store keeps no `adj_factor` for it, and
+the desk's index leg is `index_daily.close` as it comes.
 
 ### `daily`
 
