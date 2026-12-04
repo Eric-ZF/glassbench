@@ -8,6 +8,7 @@ local store exists to prevent.
 
 import contextlib
 import io
+import os
 import sys
 import unittest
 from unittest import mock
@@ -27,6 +28,8 @@ class CommandLine(unittest.TestCase):
             {"seq": 1, "type": "run.finished", "agent": None, "payload": {}, "ts": 0.0}
         ]
         with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
+                mock.patch("deskapp.keys.load_keys"), \
                 mock.patch("deskapp.runner.RunManager", return_value=manager), \
                 mock.patch("deskapp.store.Store", return_value=store), \
                 mock.patch("deskapp.events.EventBus"), \
@@ -60,6 +63,23 @@ class CommandLine(unittest.TestCase):
         from deskapp import __main__ as cli
 
         with mock.patch.object(sys, "argv", ["deskapp", "run", "NVDA", "--analysts", "market,nope"]), \
+                mock.patch("deskapp.runner.RunManager") as manager:
+            code = cli.main()
+
+        self.assertEqual(code, 2)
+        manager.return_value.submit.assert_not_called()
+
+    def test_a_provider_without_its_key_is_refused_before_anything_is_queued(self):
+        """A provider whose key is not loaded is refused, as it is on the web.
+
+        Left to the engine, the run would be queued and then fail in there,
+        long after the command line said nothing was wrong.
+        """
+        from deskapp import __main__ as cli
+
+        with mock.patch.dict(os.environ, {"MINIMAX_CN_API_KEY": ""}), \
+                mock.patch("deskapp.keys.load_keys"), \
+                mock.patch.object(sys, "argv", ["deskapp", "run", "NVDA", "--provider", "minimax-cn"]), \
                 mock.patch("deskapp.runner.RunManager") as manager:
             code = cli.main()
 

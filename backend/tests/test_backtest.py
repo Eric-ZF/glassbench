@@ -335,6 +335,56 @@ class ReuseAndReplay(unittest.TestCase):
 
         self.assertIn("factor", str(caught.exception).lower())
 
+    def test_a_price_with_no_value_is_the_desks_error(self):
+        """A bar whose price came back empty is a vendor failure, not a crash.
+
+        The same as the factor: the store hands back None, and reading it as a
+        number raises a TypeError that would come out as a 500.
+        """
+        from deskapp import simulate
+
+        def answer(api_name, params, spec, ts_code="", fields=""):
+            """A daily bar with no open price and a factor that is there."""
+            if api_name == "adj_factor":
+                return ([{"trade_date": "20240102", "adj_factor": 1.0}], None)
+            return ([{"trade_date": "20240102", "open": None, "high": 1.0,
+                      "low": 1.0, "close": None}], None)
+
+        with mock.patch.object(simulate, "_CLIENT") as client:
+            client.call_stored.side_effect = answer
+            with self.assertRaises(ValueError) as caught:
+                simulate.load_bars("600519.SH", "20240101", basis="20240108", variant="tushare_cn")
+
+        self.assertIn("open", str(caught.exception).lower())
+
+    def test_a_backtest_without_a_provider_is_a_deepseek_sibling(self):
+        """A backtest written before the provider was recorded is DeepSeek's.
+
+        The compare page pairs the backtests that differ only by the framework
+        variant, so the two are paired even when one of them has no provider
+        key at all.
+        """
+        from deskapp import api
+
+        config = {"tickers": ["600519.SH"], "dates": ["2025-09-12"], "analysts": ["market"], "depth": 1,
+                  "deep_model": "deep", "quick_model": "quick", "memory": "off", "engine_version": "test",
+                  "provider": "deepseek"}
+        mine = {"id": "bt-1", "name": "new", "status": "ready", "spent_usd": 0.0,
+                "config": config, "created_at": 1.0}
+        older = {"id": "bt-2", "name": "old", "status": "ready", "spent_usd": 0.0,
+                 "config": {k: v for k, v in config.items() if k != "provider"}, "created_at": 2.0}
+
+        store = mock.Mock()
+        store.get_backtest.return_value = mine
+        store.list_backtests.return_value = [mine, older]
+        manager = mock.Mock()
+        manager.detail.return_value = {"counts": {"finished": 0}, "items": [], "spent_usd": 0.0}
+        with mock.patch.object(api, "store", store), mock.patch.object(api, "backtests", manager):
+            siblings = api._siblings("bt-1")
+
+        self.assertEqual([s["id"] for s in siblings], ["bt-1", "bt-2"],
+                         "the backtest written before the provider existed is a pair")
+
     def test_a_missing_token_is_not_a_bad_request(self):
         """A vendor that is not configured is a vendor failure, not a bad request.
 

@@ -191,6 +191,22 @@ def tushare_trading_days(start: str, end: str) -> list[dict]:
     return _stored_rows("trade_cal", "", start, end)
 
 
+def _price(row: dict, key: str) -> float:
+    """The price in a bar, or the desk's error when the answer cannot be read.
+
+    The store hands back a missing value as None, and reading it as a number
+    would raise a TypeError -- which is not one of the engine's error types
+    and would come out as a 500.
+    """
+    value = row.get(key)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise ValueError(f"No {key} for {row.get('trade_date')}: the answer has no value")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Unusable {key} for {row.get('trade_date')}: {value!r}") from exc
+
+
 def _iso(day: str) -> str:
     """A vendor's day (YYYYMMDD) as the replay's day (YYYY-MM-DD).
 
@@ -246,8 +262,8 @@ def _tushare_series(ticker: str, start: str, basis: str) -> tuple[Bars, list[tup
         if factor is None:
             continue  # a bar from before the first factor has no basis to sit on
         scale = factor / base
-        restored.append((day, float(row["open"]) * scale, float(row["high"]) * scale,
-                         float(row["low"]) * scale, float(row["close"]) * scale))
+        restored.append((day, _price(row, "open") * scale, _price(row, "high") * scale,
+                         _price(row, "low") * scale, _price(row, "close") * scale))
     if not restored:
         raise ValueError(f"No A-share daily bars for {ticker} between {start} and {end}")
     series = Bars([r[0] for r in restored],

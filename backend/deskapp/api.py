@@ -494,6 +494,18 @@ _results_cache: dict[tuple, dict] = {}
 SIBLING_KEYS = ("dates", "analysts", "depth", "deep_model", "quick_model", "memory", "engine_version", "provider")
 
 
+def _sibling_value(cfg: dict, key: str):
+    """The value two backtests must agree on to be a variant pair.
+
+    The provider is read with the same fallback as everywhere else: the
+    backtests written before the provider was recorded are DeepSeek's, and
+    they are paired with the ones that say ``deepseek``.
+    """
+    if key == "provider":
+        return cfg.get("provider") or "deepseek"
+    return cfg.get(key)
+
+
 def _siblings(bt_id: str) -> list[dict]:
     """Backtests on the same stocks, dates, analysts and models that differ only by framework variant."""
     me = store.get_backtest(bt_id)
@@ -503,7 +515,8 @@ def _siblings(bt_id: str) -> list[dict]:
     out = []
     for bt in store.list_backtests():
         cfg = bt["config"]
-        if sorted(cfg["tickers"]) == sorted(mine["tickers"]) and all(cfg.get(k) == mine.get(k) for k in SIBLING_KEYS):
+        if (sorted(cfg["tickers"]) == sorted(mine["tickers"])
+                and all(_sibling_value(cfg, k) == _sibling_value(mine, k) for k in SIBLING_KEYS)):
             detail = backtests.detail(bt["id"])
             out.append({"id": bt["id"], "name": bt["name"], "variant": cfg.get("variant", ""), "status": bt["status"],
                         "finished": detail["counts"]["finished"], "total": len(detail["items"]), "spent_usd": detail["spent_usd"],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 import time
@@ -49,7 +50,8 @@ def main() -> int:
     # The command line is a way into the desk, so it makes the same choices
     # the web app makes: an unknown provider or analyst is refused here, before
     # anything is queued.
-    if args.provider not in PROVIDERS:
+    provider = PROVIDERS.get(args.provider)
+    if provider is None:
         print(f"Unknown provider {args.provider!r}. Choose one of: {', '.join(PROVIDERS)}.",
               file=sys.stderr)
         return 2
@@ -58,6 +60,15 @@ def main() -> int:
     if not analysts or unknown:
         print(f"Unknown analyst(s): {', '.join(unknown) or '(none given)'}. "
               f"Choose from: {', '.join(ANALYST_KEYS)}.", file=sys.stderr)
+        return 2
+
+    load_keys()
+    # The key is checked when the run is submitted on the web, and it is
+    # checked here: a provider whose key is not loaded would fail inside the
+    # engine, long after the run was queued.
+    if provider["key"] and not os.environ.get(provider["key"]):
+        print(f"{provider['key']} is missing. Put it in .env at the repository root, "
+              f"then restart Glassbench.", file=sys.stderr)
         return 2
 
     # An A-share ticker takes the Tushare path, as it does on the web app: the
@@ -71,7 +82,6 @@ def main() -> int:
         # to do it itself.
         install_tushare_vendor()
 
-    load_keys()
     store = Store(DB_PATH)
     bus = EventBus(store)
     manager = RunManager(store, bus, workers=1)
