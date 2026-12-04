@@ -14,7 +14,7 @@ import uuid
 from datetime import date, datetime
 
 from .runner import RunManager
-from .settings import ANALYST_KEYS, currency_of, engine_version
+from .settings import ANALYST_KEYS, PRICING, currency_of, engine_version
 from .store import TERMINAL_STATUSES, Store
 
 log = logging.getLogger("deskapp.backtest")
@@ -22,6 +22,33 @@ log = logging.getLogger("deskapp.backtest")
 # USD per run by analyst count, used until real runs with the same shape exist in the database.
 FALLBACK_COST_PER_RUN = {1: 0.030, 2: 0.040, 3: 0.052, 4: 0.062}
 MAX_ATTEMPTS = 2  # a failed run is retried once, then left flagged as failed (never treated as a Hold)
+
+# The budget that caps each currency. A currency with no field here has no
+# budget at all, and such a backtest is refused rather than run without a ceiling.
+BUDGET_COLUMNS = {"USD": "budget_usd", "CNY": "budget_cny"}
+
+
+class BudgetMismatch(Exception):
+    """The record's budget is in another currency, so it cannot cap anything."""
+
+
+def currency_of_config(cfg: dict) -> str:
+    """The currency a backtest's runs will be billed in."""
+    return currency_of([cfg.get("deep_model") or "", cfg.get("quick_model") or ""],
+                       str(cfg.get("provider") or ""))
+
+
+def budget_of(bt: dict) -> tuple[str, float | None]:
+    """The currency this backtest is billed in, and the budget that caps it.
+
+    A backtest with no budget in that currency has no ceiling at all: a
+    budget in the other currency can never be reached, because nothing is
+    ever spent in it.
+    """
+    currency = currency_of_config(bt.get("config") or {})
+    column = BUDGET_COLUMNS.get(currency)
+    budget = bt.get(column) if column else None
+    return currency, budget or None
 
 
 def weekly_dates(start: str, end: str, calendar_ticker: str = "SPY", a_share: bool = False) -> list[str]:
@@ -113,7 +140,8 @@ class BacktestManager:
         self.store.create_backtest(bt)
         return self.detail(bt_id)
 
-    def estimate_per_run(self, analysts: list[str], depth: int, currency: str = "USD") -> float | None:
+    def estimate_per_run(self, analysts: list[str], depth: int, currency: str = "USD",
+                         models: list[str] | None = None) -> float | None:
         """Average cost of finished runs with the same analyst set and depth.
 
         The average is in the currency the provider bills in, and it is taken
@@ -121,7 +149,14 @@ class BacktestManager:
         would be a number without a meaning. There is no fallback table for
         renminbi: a guess would be a made-up price, and the cap is enforced on
         what was actually spent instead.
+
+        A model the desk has no price for gets no estimate at all, in either
+        currency: a local model is free, and a model the provider does not
+        price costs nothing that is known here. A cap built on a made-up
+        number would stop such a backtest early for no reason.
         """
+        if models and not any(m in PRICING for m in models):
+            return None
         column = "cost_cny" if currency == "CNY" else "cost_usd"
         rows = [r for r in self.store.list_runs(100_000)
                 if r["status"] == "finished" and r["analysts"] == analysts and r["depth"] == depth
@@ -137,6 +172,12 @@ class BacktestManager:
         bt = self.store.get_backtest(bt_id)
         if bt is None:
             raise KeyError(bt_id)
+        # A record whose budget is in another currency has no ceiling: it is
+        # refused here rather than run on until the money runs out.
+        currency, budget = budget_of(bt)
+        if budget is None:
+            raise BudgetMismatch(f"This backtest will be billed in {currency} and has no budget in {currency}. "
+                                 f"Give {BUDGET_COLUMNS.get(currency, f'a budget in {currency}')} before starting it.")
         with self._lock:
             if bt_id in self._threads and self._threads[bt_id].is_alive():
                 return self.detail(bt_id)
@@ -176,16 +217,18 @@ class BacktestManager:
                 cfg, items = bt["config"], bt["items"]
                 runs = self.store.runs_by_ids([rid for it in items for rid in it["run_ids"]])
                 in_flight = [r for r in runs.values() if r["status"] not in TERMINAL_STATUSES]
-                # Each budget caps the currency it is in. The provider bills in
-                # one currency, so that is the one the cap is about.
-                currency = self._currency_of(cfg)
+                # The cap is the budget in the currency this backtest is billed
+                # in. A budget in the other currency can never be reached, so it
+                # is not a budget: the loop refuses to run without one.
+                currency, budget = budget_of(bt)
+                if budget is None:
+                    self.store.update_backtest(
+                        bt_id, status="paused",
+                        note=f"No budget in {currency}: this backtest would run without a ceiling.")
+                    return
                 column = "cost_cny" if currency == "CNY" else "cost_usd"
-                # A budget of zero means no budget in that currency: the dollars
-                # column is NOT NULL on every database, so an absent dollar
-                # budget is written as zero.
-                budget = bt.get("budget_cny") if currency == "CNY" else bt.get("budget_usd")
-                budget = budget or None
-                per_run = self.estimate_per_run(cfg["analysts"], cfg["depth"], currency)
+                models = [cfg.get("deep_model") or "", cfg.get("quick_model") or ""]
+                per_run = self.estimate_per_run(cfg["analysts"], cfg["depth"], currency, models)
                 spent = sum((r.get(column) or 0) for r in runs.values() if r.get("backtest_id") == bt_id)
 
                 pending = [i for i, it in enumerate(items) if self._needs_run(it, runs)]
@@ -200,23 +243,22 @@ class BacktestManager:
                 # Without an estimate for this currency the cap is read from what
                 # was actually spent: a run already in flight may overshoot by its
                 # own cost, and no made-up price stands in for the missing estimate.
-                if budget is not None:
-                    if per_run is not None:
-                        committed = spent + sum(max(per_run - (r.get(column) or 0), 0) for r in in_flight)
-                        over = committed + per_run > budget
-                    else:
-                        over = spent > budget
-                    if over:
-                        if in_flight:
-                            time.sleep(2)
-                            continue
-                        self.store.update_backtest(
-                            bt_id, status="paused",
-                            note=f"Budget cap reached: {spent:.2f} {currency} spent of {budget:.2f} {currency};"
-                                  + (f" next run estimated {per_run:.3f} {currency}" if per_run is not None else
-                                     " no estimate for this currency yet"),
-                        )
-                        return
+                if per_run is not None:
+                    committed = spent + sum(max(per_run - (r.get(column) or 0), 0) for r in in_flight)
+                    over = committed + per_run > budget
+                else:
+                    over = spent > budget
+                if over:
+                    if in_flight:
+                        time.sleep(2)
+                        continue
+                    self.store.update_backtest(
+                        bt_id, status="paused",
+                        note=f"Budget cap reached: {spent:.2f} {currency} spent of {budget:.2f} {currency};"
+                              + (f" next run estimated {per_run:.3f} {currency}" if per_run is not None else
+                                 " no estimate for this currency yet"),
+                    )
+                    return
 
                 idx = pending[0]
                 it = items[idx]
@@ -240,8 +282,7 @@ class BacktestManager:
     @staticmethod
     def _currency_of(cfg: dict) -> str:
         """The currency the provider bills in."""
-        return currency_of([cfg.get("deep_model") or "", cfg.get("quick_model") or ""],
-                           str(cfg.get("provider") or ""))
+        return currency_of_config(cfg)
 
     @staticmethod
     def _needs_run(item: dict, runs: dict[str, dict]) -> bool:
@@ -280,8 +321,9 @@ class BacktestManager:
                 "duration_s": round(last["finished_at"] - last["started_at"]) if last and last.get("finished_at") and last.get("started_at") else None,
             })
         remaining = counts["pending"] + counts["queued"] + counts["running"]
-        per_run_usd = self.estimate_per_run(cfg["analysts"], cfg["depth"], "USD")
-        per_run_cny = self.estimate_per_run(cfg["analysts"], cfg["depth"], "CNY")
+        models = [cfg.get("deep_model") or "", cfg.get("quick_model") or ""]
+        per_run_usd = self.estimate_per_run(cfg["analysts"], cfg["depth"], "USD", models)
+        per_run_cny = self.estimate_per_run(cfg["analysts"], cfg["depth"], "CNY", models)
         budgets = {"budget_usd": bt.get("budget_usd") or None, "budget_cny": bt.get("budget_cny") or None}
         # The currency the provider bills in: the budget that caps it is the one in this currency.
         return {**{k: bt[k] for k in ("id", "name", "created_at", "status", "note")}, **budgets,

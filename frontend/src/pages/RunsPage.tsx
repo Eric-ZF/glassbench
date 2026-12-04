@@ -4,7 +4,7 @@ import { api, type Meta, type Run, type SearchResult, type VibeSession } from ".
 import { RunDots } from "../components/CommitteeBoard";
 import { DownloadIcon, PlusIcon } from "../components/Icons";
 import { EMPTY_FILTERS, RATINGS, RunFilters, applyFilters, engineName, modelLabel, versionLabel, versionTitle, type Filters } from "../components/RunFilters";
-import { fmtClock, fmtDate, fmtDuration, fmtPrice, fmtRunCost, ratingColor } from "../format";
+import { fmtClock, fmtDate, fmtDuration, fmtPrice, fmtRunCost, oneCurrency, ratingColor } from "../format";
 
 const ANALYST_NAMES: Record<string, string> = { market: "Market", social: "Sentiment", news: "News", fundamentals: "Fundamentals" };
 const AGENT_NAMES: Record<string, string> = {
@@ -92,18 +92,25 @@ export default function RunsPage({ meta }: { meta: Meta }) {
 
   const shown = useMemo(() => {
     if (!runs) return [];
-    const get = SORTERS[sort.key];
-    return applyFilters(inFramework, filters, searchIds).sort((a, b) => {
+    const filtered = applyFilters(inFramework, filters, searchIds);
+    // Dollars and renminbi are not one number: a list holding both cannot be
+    // ranked by cost, so the cost sort falls back to newest first rather than
+    // presenting an order that means nothing.
+    const get = sort.key === "cost" && !oneCurrency(filtered) ? SORTERS.created : SORTERS[sort.key];
+    return filtered.sort((a, b) => {
       const va = get(a);
       const vb = get(b);
       return (va < vb ? -1 : va > vb ? 1 : 0) * sort.dir;
     });
   }, [runs, inFramework, filters, searchIds, sort]);
 
-  const sortable = (label: string, key: SortKey, right = false) => (
+  const costUnrankable = !oneCurrency(shown);
+  const sortable = (label: string, key: SortKey, right = false, why?: string) => (
     <th className={right ? "r" : undefined} aria-sort={sort.key === key ? (sort.dir === 1 ? "ascending" : "descending") : "none"}>
       <button
         className="th-sort"
+        disabled={!!why}
+        title={why}
         onClick={() => setSort((s) => ({ key, dir: s.key === key ? ((-s.dir) as 1 | -1) : key === "ticker" ? 1 : -1 }))}
       >
         {label}
@@ -187,7 +194,7 @@ export default function RunsPage({ meta }: { meta: Meta }) {
                   <th className="r">Stop</th>
                   <th className="r">Target</th>
                   <th>Horizon</th>
-                  {sortable("Cost est.", "cost", true)}
+                  {sortable("Cost est.", "cost", true, costUnrankable ? "This list holds both dollars and renminbi, so it cannot be ranked by cost. Showing newest first." : undefined)}
                   {sortable("Flags", "flags", true)}
                   {sortable("Started", "created")}
                 </tr>

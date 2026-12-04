@@ -26,7 +26,7 @@ from . import __version__, adapter, aihf, brokers, vibe, vibe_import
 from .events import TERMINAL_EVENTS, EventBus
 from .keys import key_status, load_keys
 from . import simulate as sim
-from .backtest import BacktestManager, sample_evenly, weekly_dates
+from .backtest import BUDGET_COLUMNS, BacktestManager, BudgetMismatch, sample_evenly, weekly_dates
 from .runner import RunManager
 from .frameworks import frameworks as framework_sheets
 from .variants import TUSHARE_VARIANT, VARIANTS
@@ -428,13 +428,19 @@ class BacktestRequest(BaseModel):
 
 
 def _check_a_budget(req: BacktestRequest) -> None:
-    """A backtest without a budget has no ceiling, and the ceiling is the point.
+    """The budget has to be in the currency this backtest will be billed in.
 
-    Each budget is in the currency of the provider that runs the backtest, and
-    at least one of them has to be given.
+    A budget in the other currency is not a budget: nothing is ever spent in
+    it, so the cap could never be reached and the backtest would run on
+    without a ceiling. The message names the currency, so the caller knows
+    which field to fill.
     """
-    if req.budget_usd is None and req.budget_cny is None:
-        raise HTTPException(400, "A backtest needs a budget: give budget_usd or budget_cny")
+    currency = currency_of([req.deep_model, req.quick_model], req.provider)
+    field = BUDGET_COLUMNS.get(currency)
+    if field is None:
+        raise HTTPException(400, f"This backtest will be billed in {currency}, and there is no budget field for {currency}.")
+    if getattr(req, field) is None:
+        raise HTTPException(400, f"This backtest will be billed in {currency}: give {field}.")
 
 
 @app.post("/api/backtests")
@@ -451,6 +457,9 @@ def create_backtest(req: BacktestRequest):
     provider = PROVIDERS.get(req.provider)
     if provider is None:
         raise HTTPException(400, f"Unknown provider '{req.provider}'. Choose one of: {', '.join(PROVIDERS)}.")
+    # The budget is checked before the calendar is fetched: a request that is
+    # refused costs no request to the vendor.
+    _check_a_budget(req)
     # The key is checked when the batch's runs are submitted, not here: a backtest
     # is created before it is started, and the run manager is where a missing key
     # belongs.
@@ -467,7 +476,6 @@ def create_backtest(req: BacktestRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     dates = sample_evenly(grid, req.sample) if req.sample else grid
-    _check_a_budget(req)
     return backtests.create(req.name, req.tickers, dates, req.analysts, req.depth, req.deep_model, req.quick_model,
                             req.budget_usd, grid={"frequency": "weekly", "start": req.start, "end": req.end,
                                                   "grid_size": len(grid), "sample": req.sample}, variant=variant,
@@ -482,6 +490,9 @@ def preview_backtest(req: BacktestRequest):
     budget can be set before anything is spent. The budget is fixed when the
     backtest is created and cannot be changed afterwards, so it has to be right
     the first time.
+
+    No budget is asked for: the preview is what the budget is chosen from, so
+    demanding one here would be a circle.
     """
     if req.end <= req.start:
         raise HTTPException(400, "End date must be after start date")
@@ -497,10 +508,10 @@ def preview_backtest(req: BacktestRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     dates = sample_evenly(grid, req.sample) if req.sample else grid
-    _check_a_budget(req)
     currency = currency_of([req.deep_model, req.quick_model], req.provider)
-    per_run_usd = backtests.estimate_per_run(req.analysts, req.depth, "USD")
-    per_run_cny = backtests.estimate_per_run(req.analysts, req.depth, "CNY")
+    models = [req.deep_model, req.quick_model]
+    per_run_usd = backtests.estimate_per_run(req.analysts, req.depth, "USD", models)
+    per_run_cny = backtests.estimate_per_run(req.analysts, req.depth, "CNY", models)
     runs = len(dates) * len(req.tickers)
     return {"grid_size": len(grid), "dates": len(dates), "runs": runs, "currency": currency,
             "estimate_per_run_usd": per_run_usd, "estimate_total_usd": per_run_usd * runs
@@ -519,6 +530,9 @@ def _backtest_action(bt_id: str, action):
         return action(bt_id)
     except KeyError:
         raise HTTPException(404, "Backtest not found")
+    except BudgetMismatch as exc:
+        # The record's budget is in another currency, so it caps nothing.
+        raise HTTPException(409, str(exc))
 
 
 @app.get("/api/backtests/{bt_id}")

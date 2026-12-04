@@ -322,17 +322,14 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
   const done = bt.counts.finished + bt.counts.failed + bt.counts.cancelled;
   const inFlight = bt.counts.running + bt.counts.queued;
   // The currency the provider bills in: the cap that applies is the one in it.
+  // A budget in the other currency is not shown: it can never be reached, so
+  // showing it as a cap would be a lie.
   const currency = bt.currency || "USD";
   const spent = currency === "CNY" ? bt.spent_cny : bt.spent_usd;
   const budget = currency === "CNY" ? bt.budget_cny : bt.budget_usd;
   const perRun = currency === "CNY" ? bt.estimate_per_run_cny : bt.estimate_per_run_usd;
   const remaining = currency === "CNY" ? bt.estimate_remaining_cny : bt.estimate_remaining_usd;
   const committed = perRun != null && budget != null ? Math.min(spent + inFlight * perRun, budget) : spent;
-  // A cap in the other currency is shown too: it is a cap, even if nothing is spent in it.
-  const otherCaps = [
-    currency !== "USD" && bt.budget_usd != null ? { currency: "USD", budget: bt.budget_usd, spent: bt.spent_usd } : null,
-    currency !== "CNY" && bt.budget_cny != null ? { currency: "CNY", budget: bt.budget_cny, spent: bt.spent_cny } : null,
-  ].filter((x): x is { currency: string; budget: number; spent: number } => x != null);
   const [pillClass, pillLabel] = BT_STATUS[bt.status];
   const dated = c.grid.sample ? `${c.dates.length} of ${c.grid.grid_size} weekly dates` : `${c.dates.length} weekly dates`;
 
@@ -364,7 +361,14 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
         </div>
         <div className="bt-actions">
           {(bt.status === "ready" || bt.status === "paused") && (
-            <button className="btn btn-primary" disabled={busy} onClick={() => act("start")}>{bt.status === "ready" ? "Start" : "Resume"}</button>
+            <button
+              className="btn btn-primary"
+              disabled={busy || budget == null}
+              title={budget == null ? `This backtest is billed in ${currency} and has no budget in it, so it cannot be started` : undefined}
+              onClick={() => act("start")}
+            >
+              {bt.status === "ready" ? "Start" : "Resume"}
+            </button>
           )}
           {bt.status === "running" && <button className="btn" disabled={busy} onClick={() => act("pause")}>Pause</button>}
           {(bt.status === "running" || bt.status === "paused" || bt.status === "ready") && (
@@ -379,19 +383,20 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
         <div className="metric"><span className="cap">Failed</span><b style={{ color: bt.counts.failed ? "var(--bad)" : undefined }}>{bt.counts.failed}</b></div>
         <div className="metric"><span className="cap">Est. per run</span><b>{fmtMoney(perRun, currency)}</b></div>
         <div className="budget">
-          <span className="cap">Spent {fmtMoney(spent, currency)} of {fmtMoney(budget, currency)} cap</span>
-          <div className="budget-bar" role="img" aria-label={`Spent ${fmtMoney(spent, currency)} of ${fmtMoney(budget, currency)}`}>
-            <em style={{ left: 0, width: `${budget ? (committed / budget) * 100 : 0}%` }} />
-            <i style={{ width: `${budget ? Math.min(spent / budget, 1) * 100 : 0}%` }} />
-          </div>
-          <span className="muted" style={{ fontSize: 11.5 }}>
-            {perRun != null ? `About ${fmtMoney(remaining, currency)} still to spend` : `No estimate for ${currency} yet: the cap is checked against what has actually been spent`}
-          </span>
-          {otherCaps.map((o) => (
-            <span key={o.currency} className="muted" style={{ fontSize: 11.5 }}>
-              Also capped at {fmtMoney(o.budget, o.currency)} (spent {fmtMoney(o.spent, o.currency)})
-            </span>
-          ))}
+          {budget == null ? (
+            <span className="cap">No {currency} cap: this backtest cannot be started</span>
+          ) : (
+            <>
+              <span className="cap">Spent {fmtMoney(spent, currency)} of {fmtMoney(budget, currency)} cap</span>
+              <div className="budget-bar" role="img" aria-label={`Spent ${fmtMoney(spent, currency)} of ${fmtMoney(budget, currency)}`}>
+                <em style={{ left: 0, width: `${budget ? (committed / budget) * 100 : 0}%` }} />
+                <i style={{ width: `${budget ? Math.min(spent / budget, 1) * 100 : 0}%` }} />
+              </div>
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                {perRun != null ? `About ${fmtMoney(remaining, currency)} still to spend` : `No estimate for ${currency} yet: the cap is checked against what has actually been spent`}
+              </span>
+            </>
+          )}
         </div>
       </div>
 

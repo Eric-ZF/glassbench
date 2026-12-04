@@ -1,5 +1,6 @@
 """Backtest batch rules, checked with a fake runner: no LLM calls, no cost."""
 
+import os
 import tempfile
 import time
 import unittest
@@ -55,7 +56,7 @@ class BacktestRules(unittest.TestCase):
 
     def run_batch(self, runs, dates, budget, tickers=("AAPL", "NVDA")):
         manager = BacktestManager(self.store, runs)
-        manager.estimate_per_run = lambda analysts, depth, currency="USD": 0.04
+        manager.estimate_per_run = lambda analysts, depth, currency="USD", models=None: 0.04
         bt = manager.create("t", list(tickers), dates, ["fundamentals", "market"], 1, "deep", "quick", budget)
         manager._stop[bt["id"]] = __import__("threading").Event()
         manager._loop(bt["id"])
@@ -76,7 +77,7 @@ class BacktestRules(unittest.TestCase):
         """
         runs = FakeRuns(self.store)
         manager = BacktestManager(self.store, runs)
-        manager.estimate_per_run = lambda analysts, depth, currency="USD": 0.04
+        manager.estimate_per_run = lambda analysts, depth, currency="USD", models=None: 0.04
         bt = manager.create("t", ["600519.SH"], ["2024-06-07"], ["market"], 1,
                             "MiniMax-M4", "MiniMax-M3.1-Flash", None,
                             provider="minimax-cn", budget_cny=1.0)
@@ -139,7 +140,7 @@ class BudgetPerCurrency(unittest.TestCase):
         """A backtest with one run, and the budget it was given."""
         runs = FakeRuns(self.store, cost=0.04, cost_cny=0.05)
         manager = BacktestManager(self.store, runs)
-        manager.estimate_per_run = lambda analysts, depth, currency="USD": per_run[0] if currency == "USD" else per_run[1]
+        manager.estimate_per_run = lambda analysts, depth, currency="USD", models=None: per_run[0] if currency == "USD" else per_run[1]
         bt = manager.create("t", ["AAPL"], ["2025-09-12", "2025-09-19"], ["market"], 1, "deep", "quick",
                             budget_usd, provider=provider, budget_cny=budget_cny)
         manager._stop[bt["id"]] = __import__("threading").Event()
@@ -179,6 +180,182 @@ class BudgetPerCurrency(unittest.TestCase):
         self.assertEqual(detail["status"], "paused")
         self.assertIn("CNY", detail["note"])
         self.assertIn("no estimate", detail["note"])
+
+
+class BudgetInTheRightCurrency(unittest.TestCase):
+    """A budget in another currency is not a budget.
+
+    Nothing is ever spent in the other currency, so its cap can never be
+    reached: the backtest would run on with no ceiling at all. The rule is
+    that the budget has to be in the currency the backtest is billed in, and
+    a request that breaks it is refused.
+    """
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        from deskapp import api
+        from deskapp.backtest import BacktestManager
+
+        self.api = api
+        self.tmp = tempfile.TemporaryDirectory()
+        scratch = Store(Path(self.tmp.name) / "desk.db")
+        self._version = bt_module.engine_version
+        bt_module.engine_version = lambda: "test"
+        self.addCleanup(setattr, bt_module, "engine_version", self._version)
+        self.runs = FakeRuns(scratch)
+        patcher = mock.patch.multiple(api, manager=mock.Mock(), backtests=BacktestManager(scratch, self.runs),
+                                      store=scratch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.client = TestClient(api.app)
+
+    def _body(self, **over):
+        body = {
+            "name": "t", "tickers": ["AAPL"], "start": "2024-01-01", "end": "2024-06-30",
+            "analysts": ["market"], "depth": 1, "deep_model": "deep", "quick_model": "quick",
+            "provider": "deepseek", "budget_usd": 5.0,
+        }
+        body.update(over)
+        return body
+
+    def _create(self, **over):
+        with mock.patch.object(self.api, "weekly_dates", return_value=["2024-01-05", "2024-01-12"]):
+            return self.client.post("/api/backtests", json=self._body(**over))
+
+    def test_a_dollar_budget_for_a_renminbi_backtest_is_refused(self):
+        """The backtest will be billed in renminbi, so it needs a renminbi budget."""
+        res = self._create(provider="minimax-cn", deep_model="MiniMax-M4", quick_model="MiniMax-M3.1-Flash",
+                           budget_usd=3.0, budget_cny=None)
+
+        self.assertEqual(res.status_code, 400)
+        detail = res.json()["detail"]
+        self.assertIn("CNY", detail)
+        self.assertIn("budget_cny", detail)
+
+    def test_a_renminbi_budget_for_a_dollar_backtest_is_refused(self):
+        """And the other way round."""
+        res = self._create(provider="deepseek", budget_usd=None, budget_cny=2.0)
+
+        self.assertEqual(res.status_code, 400)
+        detail = res.json()["detail"]
+        self.assertIn("USD", detail)
+        self.assertIn("budget_usd", detail)
+
+    def test_a_budget_in_a_third_currency_is_refused(self):
+        """Both budgets given, but the backtest is billed in neither of them."""
+        from deskapp import settings
+
+        with mock.patch.dict(settings.PRICING, {"weird-model": {"in": 1.0, "out": 1.0, "currency": "EUR"}}):
+            res = self._create(provider="minimax-cn", deep_model="weird-model", quick_model="weird-model",
+                               budget_usd=3.0, budget_cny=2.0)
+
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("EUR", res.json()["detail"])
+
+    def test_the_budget_in_the_right_currency_is_accepted(self):
+        """The rule refuses the mismatches, not the backtests."""
+        renminbi = self._create(provider="minimax-cn", deep_model="MiniMax-M4", quick_model="MiniMax-M3.1-Flash",
+                                budget_usd=None, budget_cny=30.0)
+        dollars = self._create(provider="deepseek", budget_usd=5.0)
+
+        self.assertEqual(renminbi.status_code, 200)
+        self.assertEqual(dollars.status_code, 200)
+
+    def test_a_backtest_without_any_budget_is_refused(self):
+        """A backtest with no ceiling would run on and on: the ceiling is the point."""
+        res = self._create(budget_usd=None, budget_cny=None)
+
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("budget_usd", res.json()["detail"])
+
+    def test_a_refused_backtest_costs_no_calendar_call(self):
+        """The vendor's calendar is not fetched for a request that is refused."""
+        with mock.patch.object(self.api, "weekly_dates", return_value=["2024-01-05"]) as calendar:
+            res = self._create(provider="minimax-cn", deep_model="MiniMax-M4", quick_model="MiniMax-M3.1-Flash",
+                               budget_usd=3.0, budget_cny=None)
+
+        self.assertEqual(res.status_code, 400)
+        calendar.assert_not_called()
+
+    def test_the_preview_does_not_need_a_budget(self):
+        """The preview's job is to price the backtest before the budget is chosen."""
+        with mock.patch.object(self.api, "weekly_dates", return_value=["2024-01-05"]):
+            res = self.client.post("/api/backtests/preview", json=self._body(budget_usd=None))
+
+        self.assertEqual(res.status_code, 200)
+
+    def test_a_stored_backtest_with_the_wrong_budget_cannot_be_started(self):
+        """A record made before the rule refuses to start rather than run uncapped."""
+        self.api.store.create_backtest({
+            "id": "bt-old", "name": "t", "created_at": 1.0, "status": "ready",
+            "config": {"tickers": ["AAPL"], "dates": ["2024-01-05"], "analysts": ["market"], "depth": 1,
+                       "deep_model": "MiniMax-M4", "quick_model": "MiniMax-M3.1-Flash",
+                       "memory": "off", "engine_version": "test", "provider": "minimax-cn"},
+            "items": [], "budget_usd": 39.0, "note": None})
+
+        with mock.patch.dict(os.environ, {"MINIMAX_CN_API_KEY": "test-key"}):
+            res = self.client.post("/api/backtests/bt-old/start")
+
+        self.assertEqual(res.status_code, 409)
+        self.assertIn("CNY", res.json()["detail"])
+        self.assertEqual(self.runs.submitted, [], "no run was submitted")
+
+    def test_a_stored_backtest_with_the_right_budget_starts(self):
+        """The rule refuses the mismatches, not the backtests."""
+        self.api.store.create_backtest({
+            "id": "bt-ok", "name": "t", "created_at": 1.0, "status": "ready",
+            "config": {"tickers": ["AAPL"], "dates": ["2024-01-05"], "analysts": ["market"], "depth": 1,
+                       "deep_model": "MiniMax-M4", "quick_model": "MiniMax-M3.1-Flash",
+                       "memory": "off", "engine_version": "test", "provider": "minimax-cn"},
+            "items": [], "budget_usd": None, "budget_cny": 39.0, "note": None})
+
+        with mock.patch.dict(os.environ, {"MINIMAX_CN_API_KEY": "test-key"}):
+            res = self.client.post("/api/backtests/bt-ok/start")
+
+        self.assertEqual(res.status_code, 200)
+
+
+class EstimateWithoutAPrice(unittest.TestCase):
+    """A model the desk has no price for gets no estimate.
+
+    A made-up number would be a made-up price, and a cap built on it would
+    stop a backtest early for no reason: a local model is free, and a model
+    the provider does not price costs nothing that is known here.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "desk.db")
+
+    def tearDown(self):
+        self.store._conn.close()
+        self.tmp.cleanup()
+
+    def test_an_unpriced_model_has_no_estimate(self):
+        """Neither currency gets a made-up estimate for a model with no price."""
+        manager = BacktestManager(self.store, FakeRuns(self.store))
+
+        self.assertIsNone(manager.estimate_per_run(["market"], 1, "USD", ["llama3"]))
+        self.assertIsNone(manager.estimate_per_run(["market"], 1, "CNY", ["MiniMax-M2.7"]))
+
+    def test_a_priced_model_still_gets_an_estimate(self):
+        """DeepSeek is priced, so it keeps its estimate."""
+        manager = BacktestManager(self.store, FakeRuns(self.store))
+
+        self.assertIsNotNone(manager.estimate_per_run(["market"], 1, "USD", ["deepseek-v4-pro"]))
+
+    def test_a_backtest_on_an_unpriced_model_has_no_estimate(self):
+        """The backtest's own estimate is empty, so the cap is read from what was spent."""
+        manager = BacktestManager(self.store, FakeRuns(self.store))
+        bt = manager.create("t", ["AAPL"], ["2025-09-12"], ["market"], 1, "llama3", "llama3", 5.0,
+                            provider="ollama")
+
+        detail = manager.detail(bt["id"])
+
+        self.assertIsNone(detail["estimate_per_run_usd"])
+        self.assertIsNone(detail["estimate_per_run_cny"])
 
 
 class BacktestPreview(unittest.TestCase):
@@ -242,15 +419,6 @@ class BacktestPreview(unittest.TestCase):
         self.assertEqual(data["estimate_per_run_usd"], 0.04)
         self.assertAlmostEqual(data["estimate_total_usd"], 0.04 * 20)
 
-    def test_a_backtest_without_a_budget_is_refused(self):
-        """A backtest with no ceiling would run on and on: the ceiling is the point."""
-        grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
-
-        res, _ = self._preview(grid, budget_usd=None)
-
-        self.assertEqual(res.status_code, 400)
-        self.assertIn("budget", res.json()["detail"])
-
     def test_a_renminbi_budget_is_accepted_on_its_own(self):
         """The budget may be given in renminbi only, and the preview says which currency."""
         grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
@@ -265,7 +433,7 @@ class BacktestPreview(unittest.TestCase):
         """No renminbi runs yet: the estimate is empty, not a made-up number."""
         grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
         self.api.backtests.estimate_per_run.side_effect = (
-            lambda analysts, depth, currency="USD": 0.04 if currency == "USD" else None)
+            lambda analysts, depth, currency="USD", models=None: 0.04 if currency == "USD" else None)
 
         res, _ = self._preview(grid, provider="minimax-cn",
                                deep_model="MiniMax-M4", quick_model="MiniMax-M3.1-Flash")

@@ -89,6 +89,16 @@ export function currencyOf(models: string[], provider: string, meta: Meta): stri
   return meta.providers.find((p) => p.id === provider)?.currency ?? "USD";
 }
 
+/**
+ * Whether a cost ranking across the list would mean anything.
+ *
+ * Dollars and renminbi are never one number: a list that holds both cannot be
+ * ranked by cost.
+ */
+export function oneCurrency(runs: { currency?: string | null }[]): boolean {
+  return new Set(runs.map((r) => r.currency ?? "USD")).size <= 1;
+}
+
 export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
