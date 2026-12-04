@@ -3361,9 +3361,9 @@ class BacktestVariant(unittest.TestCase):
         """The replay's prices are named per path: an A-share replay is not Yahoo's."""
         from deskapp import api
 
-        self.assertIn("Tushare", api._prices_note(["600519.SH"]))
-        self.assertIn("store", api._prices_note(["600519.SH"]))
-        self.assertIn("Yahoo", api._prices_note(["AAPL"]))
+        self.assertIn("Tushare", api._prices_note("tushare_cn"))
+        self.assertIn("store", api._prices_note("tushare_cn"))
+        self.assertIn("Yahoo", api._prices_note("prompt_pre1196"))
 
     def test_a_backtest_on_the_yahoo_shanghai_spelling_takes_the_tushare_path(self):
         self.assertEqual(self._variant(["600519.SS"]), "tushare_cn")
@@ -3472,7 +3472,7 @@ class TushareReplay(unittest.TestCase):
                 simulate.Decision("2024-01-03", "Buy", "run-1", entry=100.0, stop=90.0),
                 simulate.Decision("2024-01-08", "Hold", "run-2", entry=100.0, stop=90.0),
             ]
-            result = simulate.run_ticker(self.CODE, decisions, 10)
+            result = simulate.run_ticker(self.CODE, decisions, 10, variant="tushare_cn")
 
         closes = dict(zip(result["dates"], result["close"]))
         # The basis is the last decision's date, 2024-01-08, where the factor is 1.25.
@@ -3489,7 +3489,7 @@ class TushareReplay(unittest.TestCase):
         client, calls = self._client({"daily": bars, "adj_factor": factors})
 
         with mock.patch.object(simulate, "_CLIENT", client):
-            loaded = simulate.load_bars(self.CODE, "20240101", basis="20240108")
+            loaded = simulate.load_bars(self.CODE, "20240101", basis="20240108", variant="tushare_cn")
 
         self.assertEqual(loaded.dates,
                          ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
@@ -3531,7 +3531,8 @@ class TushareReplay(unittest.TestCase):
 
         with mock.patch.object(simulate, "_CLIENT", client):
             with self.assertRaises(ValueError) as caught:
-                simulate.run_ticker(self.CODE, [simulate.Decision("20240103", "Buy")], 10)
+                simulate.run_ticker(self.CODE, [simulate.Decision("20240103", "Buy")], 10,
+                                    variant="tushare_cn")
 
         message = str(caught.exception)
         self.assertIn(self.CODE, message)
@@ -3545,7 +3546,7 @@ class TushareReplay(unittest.TestCase):
 
         with mock.patch.object(simulate, "_CLIENT", client):
             with self.assertRaises(ValueError) as caught:
-                simulate.load_bars(self.CODE, "20240101", basis="20240108")
+                simulate.load_bars(self.CODE, "20240101", basis="20240108", variant="tushare_cn")
 
         self.assertIn("factor", str(caught.exception).lower())
 
@@ -3560,7 +3561,7 @@ class TushareReplay(unittest.TestCase):
         client, calls = self._client({"daily": bars, "adj_factor": factors})
 
         with mock.patch.object(simulate, "_CLIENT", client):
-            simulate.load_bars(self.CODE, "2024-01-01", basis="2024-01-08")
+            simulate.load_bars(self.CODE, "2024-01-01", basis="2024-01-08", variant="tushare_cn")
 
         for name in ("daily", "adj_factor"):
             asked = [params for api, params, _ in calls if api == name]
@@ -3599,7 +3600,7 @@ class TushareReplay(unittest.TestCase):
                 simulate.run_ticker(self.CODE, [
                     simulate.Decision("2024-01-03", "Buy", "run-1", entry=100.0),
                     simulate.Decision("2024-01-08", "Hold", "run-2"),
-                ], 10)
+                ], 10, variant="tushare_cn")
 
         self.assertIn("factor", str(caught.exception).lower())
 

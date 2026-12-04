@@ -220,5 +220,143 @@ class BacktestPreview(unittest.TestCase):
         self.assertIn("quota", res.json()["detail"])
 
 
+class ReuseAndReplay(unittest.TestCase):
+    """A reused run must be the same run, and a replay must use the prices its decisions came from."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "desk.db")
+
+    def tearDown(self):
+        self.store._conn.close()
+        self.tmp.cleanup()
+
+    def _finished_run(self, provider: str) -> str:
+        """A finished run with the given provider."""
+        run_id = f"run-{provider}"
+        self.store.create_run({
+            "id": run_id, "ticker": "600519.SH", "trade_date": "2025-09-12",
+            "analysts": ["market"], "depth": 1, "deep_model": "deep", "quick_model": "quick",
+            "status": "finished", "created_at": time.time(), "started_at": time.time(),
+            "finished_at": time.time(), "cost_usd": 0.04, "rating": "Hold",
+            "engine_version": "test", "purpose": "backtest", "backtest_id": "bt-1",
+            "memory": "off", "variant": "", "provider": provider,
+        })
+        return run_id
+
+    def test_a_run_of_another_provider_is_not_reused(self):
+        """minimax and minimax-cn suggest the same model ids.
+
+        The reuse matched on everything but the provider, so a backtest on one
+        endpoint took the decisions of another -- for free, and wrong.
+        """
+        run_id = self._finished_run("minimax")
+
+        found = self.store.find_reusable_run(
+            "600519.SH", "2025-09-12", ["market"], 1, "deep", "quick", "off", "test", "",
+            provider="minimax",
+        )
+        self.assertIsNotNone(found, "the same provider's run is reused")
+        self.assertEqual(found["id"], run_id)
+
+        other = self.store.find_reusable_run(
+            "600519.SH", "2025-09-12", ["market"], 1, "deep", "quick", "off", "test", "",
+            provider="minimax-cn",
+        )
+        self.assertIsNone(other, "another provider's run is not reused")
+
+    def test_a_run_without_a_provider_counts_as_deepseek(self):
+        """The runs written before the provider column default to DeepSeek."""
+        run_id = self._finished_run("deepseek")
+        self.store._conn.execute("UPDATE runs SET provider = NULL WHERE id = ?", (run_id,))
+        self.store._conn.commit()
+
+        found = self.store.find_reusable_run(
+            "600519.SH", "2025-09-12", ["market"], 1, "deep", "quick", "off", "test", "",
+            provider="deepseek",
+        )
+        self.assertIsNotNone(found, "an old run is a DeepSeek run")
+
+    def test_the_replay_follows_the_variant_of_the_decisions(self):
+        """An A-share backtest on another variant replays on that variant's prices.
+
+        The decisions came from the engine's US path, so the replay has to use
+        the same prices: a Tushare factor cannot be applied to a Yahoo entry
+        price.
+        """
+        import pandas as pd
+
+        from deskapp import simulate
+
+        frame = pd.DataFrame(
+            {"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0]},
+            index=pd.to_datetime(["2025-09-12"]),
+        )
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(simulate, "PRICES_DIR", Path(tmp)), \
+                mock.patch("yfinance.Ticker") as ticker:
+            ticker.return_value.history.return_value = frame
+            simulate.run_ticker("600519.SH", [simulate.Decision("2025-09-12", "Buy")], 10,
+                                variant="prompt_pre1196")
+
+        self.assertTrue(ticker.return_value.history.called, "Yahoo answered, not the store")
+
+    def test_the_prices_note_follows_the_variant(self):
+        """The payload says which prices the replay traded on."""
+        from deskapp import api
+
+        self.assertIn("Tushare", api._prices_note("tushare_cn"))
+        self.assertIn("Yahoo", api._prices_note("prompt_pre1196"))
+        self.assertIn("that ticker's last decision date", api._prices_note("tushare_cn"))
+
+    def test_the_siblings_compare_the_provider(self):
+        """Two backtests that differ only in the provider are not a variant pair.
+
+        The compare page says that only the framework variant differs, so a
+        backtest on another provider must not sit beside this one.
+        """
+        from deskapp import api
+
+        self.assertIn("provider", api.SIBLING_KEYS)
+
+    def test_a_factor_with_no_value_is_the_desks_error(self):
+        """A factor that came back empty is a vendor failure, not a crash.
+
+        The store hands back a missing value as None, and reading it as a
+        number would raise a TypeError -- which is not one of the engine's
+        error types and would come out as a 500.
+        """
+        from deskapp import simulate
+
+        with mock.patch.object(simulate, "_CLIENT") as client:
+            client.call_stored.return_value = ([{"trade_date": "20240102", "adj_factor": None}], None)
+            with self.assertRaises(ValueError) as caught:
+                simulate.load_bars("600519.SH", "20240101", basis="20240108", variant="tushare_cn")
+
+        self.assertIn("factor", str(caught.exception).lower())
+
+    def test_a_missing_token_is_not_a_bad_request(self):
+        """A vendor that is not configured is a vendor failure, not a bad request.
+
+        VendorNotConfiguredError is also a ValueError, so it has to be caught
+        before it: a missing token is not something the caller sent wrong.
+        """
+        from fastapi.testclient import TestClient
+
+        from deskapp import api
+        from tradingagents.dataflows.errors import VendorNotConfiguredError
+
+        with mock.patch.object(api, "weekly_dates",
+                               side_effect=VendorNotConfiguredError("TUSHARE_TOKEN is not set")):
+            with TestClient(api.app) as client:
+                res = client.post("/api/backtests", json={
+                    "name": "t", "tickers": ["600519.SH"], "start": "2024-01-01", "end": "2024-06-30",
+                    "analysts": ["market"], "depth": 1, "deep_model": "d", "quick_model": "q",
+                    "provider": "deepseek", "budget_usd": 1.0,
+                })
+
+        self.assertEqual(res.status_code, 502)
+
+
 if __name__ == "__main__":
     unittest.main()

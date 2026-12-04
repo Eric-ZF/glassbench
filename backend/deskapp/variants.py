@@ -29,6 +29,11 @@ from .capture import CURRENT_CAPTURE
 
 log = logging.getLogger("deskapp.variants")
 
+# The variant that serves A-shares. It lives here, with the variants, because
+# the command line routes an A-share to it as well and must not drag the web
+# app in to ask.
+TUSHARE_VARIANT = "tushare_cn"
+
 VARIANTS = {
     "": {"label": "Stock", "detail": "TradingAgents as released"},
     "prompt_pre1196": {"label": "Decisive wording", "detail": "Manager prompts from before commit a4acd8a (reserve Hold for genuinely balanced evidence). Only for engines between a4acd8a and 62d3479; upstream fixed the Hold default in 62d3479 (v0.5.0), so newer engines refuse this variant."},

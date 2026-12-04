@@ -50,9 +50,9 @@ def weekly_dates(start: str, end: str, calendar_ticker: str = "SPY", a_share: bo
 
 def _weekly_dates_a_share(start: str, end: str) -> list[str]:
     """Last open day of each week, from the Chinese trading calendar."""
-    from .simulate import a_share_trading_days
+    from .simulate import tushare_trading_days
 
-    rows = a_share_trading_days(start, _next_day(end))
+    rows = tushare_trading_days(start, _next_day(end))
     days = []
     for row in rows:
         if str(row.get("exchange") or "") != "SSE":
@@ -192,7 +192,7 @@ class BacktestManager:
                 it = items[idx]
                 reusable = None if it["run_ids"] else self.store.find_reusable_run(
                     it["ticker"], it["date"], cfg["analysts"], cfg["depth"], cfg["deep_model"], cfg["quick_model"],
-                    "off", cfg["engine_version"], cfg.get("variant", ""),
+                    "off", cfg["engine_version"], cfg.get("variant", ""), cfg.get("provider", "deepseek"),
                 )
                 if reusable:
                     it["run_ids"].append(reusable["id"])

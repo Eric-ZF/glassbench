@@ -240,6 +240,10 @@ curl -X POST http://127.0.0.1:8765/api/backtests \
 
 - **代码不用再按 Yahoo 拼法输入** ✓：Tushare 认 `.SH` ✓ 也认 `.SS` ✓（`.SS` 会被转成 `.SH` ✓）——
   以前"回放取不到价格 → 结果接口 502"那条坑没有了 ✓
+- **回放跟着决策走** ✓：回测指定了**别的变体**（比如 `prompt_pre1196` ✓），
+  决策就在那条路上跑 ✓，回放也就用那条路的价格 ✓（Yahoo ✓）——
+  **不会**拿 Tushare 的因子去换算 Yahoo 的入场价 ✓（那会把两个尺度混在一起 ✓）。
+  变体在界面上不暴露 ✓，要指定就走接口 ✓。
 - **美股回测仍是"今天基准"** ⚠️：Yahoo 拿不到历史因子序列 ✓，做不到真点时 ✓。
   **这是取舍，不是 bug** ✓——A 股那条比美股那条**严** ✓
   （美股那条的"今天的价位"被**今天生效的因子**改写过 ✓，"当时的价位"这个概念在那里没有了 ✓）
@@ -339,8 +343,10 @@ ls state/tushare_store/<代码>_<名字>/
 cat state/tushare_store/<代码>_<名字>/daily.index.json     # 已确认的区间
 ```
 
-> 命令行那条 `run` 只支持默认的 DeepSeek 模型 ✓；
-> 要用别的 provider 就走界面或 API ✓。
+> 命令行那条 `run` 带 `--provider` ✓，可以选 provider ✓
+> （`--provider minimax-cn --deep-model MiniMax-M2.7 --quick-model MiniMax-M2.7-highspeed` ✓）；
+> 填错的 provider 或分析师**在命令行就报错** ✓，不会跑起来才炸 ✓。
+> A 股代码走命令行**自动切到 Tushare** ✓（和界面一致 ✓）。
 
 ---
 

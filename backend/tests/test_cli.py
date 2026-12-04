@@ -1,0 +1,71 @@
+"""The command line makes the same choices the web app makes.
+
+The command line is a way into the desk, so an A-share ticker has to take
+the Tushare path there as well: on the engine's US path the price table of
+a past date is rewritten by today's dividends, which is the one thing the
+local store exists to prevent.
+"""
+
+import contextlib
+import io
+import sys
+import unittest
+from unittest import mock
+
+
+class CommandLine(unittest.TestCase):
+    """``python -m deskapp run`` routes an A-share to Tushare, and checks its arguments."""
+
+    def _submit(self, argv):
+        """The arguments one command-line run was submitted with."""
+        from deskapp import __main__ as cli
+
+        manager = mock.Mock()
+        manager.submit.return_value = "run-1"
+        store = mock.Mock()
+        store.events_since.return_value = [
+            {"seq": 1, "type": "run.finished", "agent": None, "payload": {}, "ts": 0.0}
+        ]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch("deskapp.runner.RunManager", return_value=manager), \
+                mock.patch("deskapp.store.Store", return_value=store), \
+                mock.patch("deskapp.events.EventBus"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.main()
+        return manager.submit.call_args
+
+    def test_an_a_share_run_goes_to_the_tushare_path(self):
+        """An A-share run must not read the engine's US prices."""
+        call = self._submit(["deskapp", "run", "600519.SH", "--date", "2025-11-28"])
+        self.assertEqual(call.kwargs.get("variant"), "tushare_cn")
+
+    def test_a_us_run_keeps_the_default_path(self):
+        """A US ticker is not routed to Tushare."""
+        call = self._submit(["deskapp", "run", "NVDA"])
+        self.assertEqual(call.kwargs.get("variant"), "")
+
+    def test_an_unknown_provider_is_refused_before_anything_is_queued(self):
+        """The web app refuses an unknown provider; the command line does too."""
+        from deskapp import __main__ as cli
+
+        with mock.patch.object(sys, "argv", ["deskapp", "run", "NVDA", "--provider", "nope"]), \
+                mock.patch("deskapp.runner.RunManager") as manager:
+            code = cli.main()
+
+        self.assertEqual(code, 2)
+        manager.return_value.submit.assert_not_called()
+
+    def test_an_unknown_analyst_is_refused_before_anything_is_queued(self):
+        """The web app refuses an unknown analyst; the command line does too."""
+        from deskapp import __main__ as cli
+
+        with mock.patch.object(sys, "argv", ["deskapp", "run", "NVDA", "--analysts", "market,nope"]), \
+                mock.patch("deskapp.runner.RunManager") as manager:
+            code = cli.main()
+
+        self.assertEqual(code, 2)
+        manager.return_value.submit.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

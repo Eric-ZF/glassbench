@@ -125,6 +125,8 @@ curl -X POST http://127.0.0.1:8765/api/runs -H 'Content-Type: application/json' 
 
 **代码怎么写**：`.SH` 和 `.SS` 都认 ✓（`.SS` 会自动转成 `.SH` ✓），
 深市 `.SZ` ✓ 两边一样 ✓。美股代码仍然走原来那条路 ✓。
+**命令行也一样** ✓（`python -m deskapp run 600519.SH …` 走 Tushare 路径 ✓）——
+不切过去的话，那个日期的价表会被**今天**的除权改写过 ✓，那正是这套存储要杜绝的事 ✓。
 
 口径和坑见 [`tushare-a-share.md`](tushare-a-share.md)（英文）和
 [`tushare-a-share-功能说明.md`](tushare-a-share-功能说明.md)（中文）✓。
@@ -221,10 +223,10 @@ curl -X POST http://127.0.0.1:8765/api/backtests -H 'Content-Type: application/j
 ### 3.3 跑起来
 
 ```bash
-curl -X POST http://127.0.0.1:8766/api/backtests/<bt_id>/start     # 开始
-curl -X POST http://127.0.0.1:8766/api/backtests/<bt_id>/pause     # 暂停（在跑的跑完）
-curl -X POST http://127.0.0.1:8766/api/backtests/<bt_id>/cancel    # 取消
-curl http://127.0.0.1:8766/api/backtests/<bt_id>                   # 进度
+curl -X POST http://127.0.0.1:8765/api/backtests/<bt_id>/start     # 开始
+curl -X POST http://127.0.0.1:8765/api/backtests/<bt_id>/pause     # 暂停（在跑的跑完）
+curl -X POST http://127.0.0.1:8765/api/backtests/<bt_id>/cancel    # 取消
+curl http://127.0.0.1:8765/api/backtests/<bt_id>                   # 进度
 ```
 
 **可以随时暂停和继续** ✓（暂停只是不再提交新的 run ✓，在跑的会跑完 ✓）。
@@ -232,7 +234,7 @@ curl http://127.0.0.1:8766/api/backtests/<bt_id>                   # 进度
 ### 3.4 结果怎么读
 
 ```bash
-curl "http://127.0.0.1:8766/api/backtests/<bt_id>/results?cost_bps=10"
+curl "http://127.0.0.1:8765/api/backtests/<bt_id>/results?cost_bps=10"
 ```
 
 | 策略 | 是什么 |
@@ -250,6 +252,8 @@ curl "http://127.0.0.1:8766/api/backtests/<bt_id>/results?cost_bps=10"
 
 **一次真实的例子**（600519.SH，3 个日期，604 天 ✓）：
 `agents_rating` +3.22% ✓ / `agents_levels` −1.75% ✓ / `buy_hold` +1.84% ✓。
+⚠️ **这组数字来自一次性的试点**（回测 id `bt-20261203-222358-bc4a` ✓）——
+它的记录在 **`data/desk.db` 里，那是运行期状态、不进仓库** ✓，所以仓库里查不到它 ✓。
 **三个点不是结论** ✓ —— 三次决策的样本说明不了什么 ✓，只是这条链路能跑通 ✓。
 
 ### 3.5 回放的规则（看结果前先知道）
@@ -283,7 +287,7 @@ curl "http://127.0.0.1:8766/api/backtests/<bt_id>/results?cost_bps=10"
 在 **Compare** 里并排看 ✓：
 
 ```bash
-curl "http://127.0.0.1:8766/api/backtests/<bt_id>/compare?cost_bps=10"
+curl "http://127.0.0.1:8765/api/backtests/<bt_id>/compare?cost_bps=10"
 ```
 
 给出每个变体的**评级分布** ✓、**仓位水平** ✓、以及 **buy & hold** ✓。

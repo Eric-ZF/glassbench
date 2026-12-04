@@ -29,7 +29,7 @@ from . import simulate as sim
 from .backtest import BacktestManager, sample_evenly, weekly_dates
 from .runner import RunManager
 from .frameworks import frameworks as framework_sheets
-from .variants import VARIANTS
+from .variants import TUSHARE_VARIANT, VARIANTS
 from .settings import AIHF_DEFAULT_MODEL, AIHF_ENGINE, AIHF_PRIVATE_DIR, ANALYST_KEYS, DB_PATH, FRONTEND_DIST, MODELS, PRICING, PROVIDERS, RUNS_DIR, VT_ENGINE, default_trade_date, engine_build, engine_version
 from .store import TERMINAL_STATUSES, Store
 from .tushare_symbols import A_SHARE_SUFFIXES
@@ -141,7 +141,6 @@ def list_frameworks():
 # the same way as .SH, because the two name the same instrument: serving one of them from Yahoo
 # and the other from Tushare would hand the analyst two different sets of numbers for one company.
 # The suffixes themselves live with the symbol rules (deskapp/tushare_symbols.py).
-TUSHARE_VARIANT = "tushare_cn"
 
 
 def _is_a_share(ticker: str) -> bool:
@@ -430,12 +429,14 @@ def create_backtest(req: BacktestRequest):
         # An A-share backtest is gridded on the Chinese trading calendar: a date
         # the market was closed has no prices, and the run for it would fail.
         grid = weekly_dates(req.start, req.end, a_share=variant == TUSHARE_VARIANT)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
     except VendorError as exc:
         # The vendor could not answer: the calendar is what the grid is made of,
         # so the backtest cannot start. Say so, with the vendor's own reason.
+        # A vendor error is also a ValueError, so it is caught first: a missing
+        # token is not a bad request.
         raise HTTPException(502, f"The trading calendar could not be fetched: {exc}")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     dates = sample_evenly(grid, req.sample) if req.sample else grid
     return backtests.create(req.name, req.tickers, dates, req.analysts, req.depth, req.deep_model, req.quick_model,
                             req.budget_usd, grid={"frequency": "weekly", "start": req.start, "end": req.end,
@@ -459,10 +460,12 @@ def preview_backtest(req: BacktestRequest):
     variant = _backtest_variant(req.tickers, req.variant)
     try:
         grid = weekly_dates(req.start, req.end, a_share=variant == TUSHARE_VARIANT)
+    except VendorError as exc:
+        # A vendor error is also a ValueError, so it is caught first: a missing
+        # token is not a bad request.
+        raise HTTPException(502, f"The trading calendar could not be fetched: {exc}")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    except VendorError as exc:
-        raise HTTPException(502, f"The trading calendar could not be fetched: {exc}")
     dates = sample_evenly(grid, req.sample) if req.sample else grid
     per_run = backtests.estimate_per_run(req.analysts, req.depth)
     runs = len(dates) * len(req.tickers)
@@ -488,7 +491,7 @@ def get_backtest(bt_id: str):
 
 
 _results_cache: dict[tuple, dict] = {}
-SIBLING_KEYS = ("dates", "analysts", "depth", "deep_model", "quick_model", "memory", "engine_version")
+SIBLING_KEYS = ("dates", "analysts", "depth", "deep_model", "quick_model", "memory", "engine_version", "provider")
 
 
 def _siblings(bt_id: str) -> list[dict]:
@@ -533,17 +536,18 @@ def compare_variants(bt_id: str, cost_bps: float = 10):
     return {"backtest_id": bt_id, "cost_bps": cost_bps, "variants": rows}
 
 
-def _prices_note(tickers: list[str]) -> str:
+def _prices_note(variant: str) -> str:
     """What the replay traded on, said per path.
 
-    An A-share replay runs on the store's raw bars and raw adjustment
-    factors, put on one basis -- the as-of basis of the backtest's last
-    decision date. A US replay runs on Yahoo's adjusted series, which is on
-    today's factors.
+    A Tushare replay runs on the store's raw bars and raw adjustment
+    factors, put on one basis -- the as-of basis of that ticker's last
+    decision date. Every other replay runs on Yahoo's adjusted series, which
+    is on today's factors. The path follows the decisions: the replay of a
+    decision made on one path has to use that path's prices.
     """
-    if any(_is_a_share(ticker) for ticker in tickers):
+    if variant == TUSHARE_VARIANT:
         return ("Tushare daily bars and adjustment factors from the local store, on the as-of basis "
-                "of the backtest's last decision date")
+                "of that ticker's last decision date")
     return "Yahoo daily, adjusted for splits and dividends (same basis as the engine)"
 
 
@@ -570,13 +574,16 @@ def backtest_results(bt_id: str, cost_bps: float = 10):
         if not decisions:
             continue
         try:
-            tickers.append(sim.run_ticker(ticker, decisions, cost_bps))
-        except ValueError as exc:
-            raise HTTPException(502, str(exc))
+            tickers.append(sim.run_ticker(ticker, decisions, cost_bps,
+                                        variant=detail["config"].get("variant", "")))
         except VendorError as exc:
             # The vendor could not answer: the prices are what the replay
-            # trades on, so there is nothing to replay.
+            # trades on, so there is nothing to replay. A vendor error is also
+            # a ValueError, so it is caught first: a missing token is not a
+            # bad request.
             raise HTTPException(502, f"The prices could not be fetched: {exc}")
+        except ValueError as exc:
+            raise HTTPException(502, str(exc))
     if not tickers:
         raise HTTPException(409, "No finished decisions to replay yet")
     combined = sim.combine(tickers) if len(tickers) > 1 else None
@@ -585,7 +592,7 @@ def backtest_results(bt_id: str, cost_bps: float = 10):
     # The prices the replay traded on, said per path: an A-share replay runs on
     # the store's raw bars and raw factors, put on one basis; a US replay runs
     # on Yahoo's adjusted series.
-    prices = _prices_note(detail["config"]["tickers"])
+    prices = _prices_note(detail["config"].get("variant", ""))
     result = {
         "backtest_id": bt_id, "name": detail["name"], "config": detail["config"], "spent_usd": detail["spent_usd"],
         "tickers": tickers, "combined": combined,

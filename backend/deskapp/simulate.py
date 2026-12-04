@@ -30,7 +30,8 @@ from .settings import DATA_DIR
 from .tushare_client import TushareClient
 from .tushare_market import ADJ_FACTOR_FIELDS, DAILY_FIELDS
 from .tushare_store import SPECS
-from .tushare_symbols import is_a_share, tushare_symbol
+from .tushare_symbols import tushare_symbol
+from .variants import TUSHARE_VARIANT
 
 PRICES_DIR = DATA_DIR / "prices"
 RATING_TARGET = {"Buy": 1.0, "Overweight": 0.5, "Underweight": 0.0, "Sell": 0.0}
@@ -68,26 +69,27 @@ def _price_lock(path) -> "threading.Lock":
         return _PRICE_LOCKS.setdefault(str(path), threading.Lock())
 
 
-def load_bars(ticker: str, start: str, basis: str | None = None) -> Bars:
+def load_bars(ticker: str, start: str, basis: str | None = None, variant: str = "") -> Bars:
     """Daily OHLC for the replay.
 
-    An A-share ticker's bars come from the local store -- the raw bars and the
-    raw adjustment factors -- restored to one basis: the as-of basis of the
+    The prices come from the vendor whose path the decisions were made on: the
+    Tushare variant replays on the local store -- the raw bars and the raw
+    adjustment factors -- restored to one basis, the as-of basis of the
     backtest's last decision date. Yahoo's series is adjusted with today's
     factors, so it is not the price the analysts saw on the day they decided,
-    and the US path is left as it is.
+    and every other variant replays on it.
 
     ``basis`` is the date the series is put on: the caller knows it (it is the
     last decision's date) and the prices in the decisions have to be moved onto
     the same basis.
     """
-    if is_a_share(ticker):
+    if variant == TUSHARE_VARIANT:
         if basis is None:
             raise ValueError(
-                f"The A-share replay of {ticker} needs a basis date: "
+                f"The Tushare replay of {ticker} needs a basis date: "
                 "the last decision's date"
             )
-        return _a_share_series(ticker, start, basis)[0]
+        return _tushare_series(ticker, start, basis)[0]
 
     import pandas as pd
     import yfinance as yf
@@ -119,10 +121,10 @@ def load_bars(ticker: str, start: str, basis: str | None = None) -> Bars:
                 df["Low"].to_numpy(float), df["Close"].to_numpy(float))
 
 
-# --- the A-share series ----------------------------------------------------------------
-# The bars of an A-share come from the local store: the raw bars and the raw adjustment
+# --- the Tushare series ----------------------------------------------------------------
+# The bars of a Tushare run come from the local store: the raw bars and the raw adjustment
 # factors, restored to one basis. Yahoo's series is adjusted with today's factors, so it is
-# not the price the analysts saw on the day they decided -- the US path is left as it is.
+# not the price the analysts saw on the day they decided -- every other variant replays on it.
 _CLIENT: TushareClient | None = None
 
 
@@ -180,7 +182,7 @@ def _stored_rows(api_name: str, ts_code: str, start: str, end: str) -> list[dict
     return rows
 
 
-def a_share_trading_days(start: str, end: str) -> list[dict]:
+def tushare_trading_days(start: str, end: str) -> list[dict]:
     """The Chinese trading calendar, from the local store.
 
     One calendar serves both exchanges: Shanghai and Shenzhen close on the
@@ -211,7 +213,7 @@ def _factor_in_force(factors: list[tuple[str, float]], day: str) -> float | None
     return value
 
 
-def _a_share_series(ticker: str, start: str, basis: str) -> tuple[Bars, list[tuple[str, float]]]:
+def _tushare_series(ticker: str, start: str, basis: str) -> tuple[Bars, list[tuple[str, float]]]:
     """The A-share bars of the window on one basis, and the factors they were built from.
 
     ``adj_B(X) = raw(X) × factor(X) / factor(B)`` -- the price table's own
@@ -223,8 +225,15 @@ def _a_share_series(ticker: str, start: str, basis: str) -> tuple[Bars, list[tup
     ts_code = tushare_symbol(ticker)
     end = date.today().isoformat()
     rows = _stored_rows("daily", ts_code, start, end)
-    factors = [(_iso(row["trade_date"]), float(row["adj_factor"]))
-               for row in _stored_rows("adj_factor", ts_code, start, end)]
+    factors = []
+    for row in _stored_rows("adj_factor", ts_code, start, end):
+        value = row.get("adj_factor")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raise ValueError(
+                f"No adjustment factor for {ticker} on {row.get('trade_date')}: "
+                "the answer has no value"
+            )
+        factors.append((_iso(row["trade_date"]), float(value)))
     if not rows:
         raise ValueError(f"No A-share daily bars for {ticker} between {start} and {end}")
     base = _factor_in_force(factors, basis)
@@ -533,17 +542,19 @@ def exposure_periods(bars: Bars, start: int, result: dict) -> list[dict]:
     return periods
 
 
-def run_ticker(ticker: str, decisions: list[Decision], cost_bps: float, bars: Bars | None = None) -> dict:
+def run_ticker(ticker: str, decisions: list[Decision], cost_bps: float, bars: Bars | None = None,
+               variant: str = "") -> dict:
     decisions = sorted(decisions, key=lambda d: d.date)
     if bars is None:
         first = date.fromisoformat(decisions[0].date)
         history = (first - timedelta(days=420)).isoformat()
-        if is_a_share(ticker):
+        if variant == TUSHARE_VARIANT:
             # The basis is the last decision's date: one basis for the whole
             # series and for the levels in the decisions, so the two can be
-            # compared with each other.
+            # compared with each other. The path follows the decisions: a
+            # decision made on the engine's US path is replayed on it.
             basis = decisions[-1].date
-            bars, factors = _a_share_series(ticker, history, basis)
+            bars, factors = _tushare_series(ticker, history, basis)
             decisions = _restate_levels(decisions, factors, basis)
         else:
             bars = load_bars(ticker, history)

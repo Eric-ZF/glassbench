@@ -187,13 +187,22 @@ class Store:
         return data
 
     def find_reusable_run(self, ticker: str, trade_date: str, analysts: list[str], depth: int, deep_model: str,
-                          quick_model: str, memory: str, engine_version: str, variant: str = "") -> dict | None:
-        """A finished run with identical inputs, so a backtest never pays for the same decision twice."""
+                          quick_model: str, memory: str, engine_version: str, variant: str = "",
+                          provider: str = "deepseek") -> dict | None:
+        """A finished run with identical inputs, so a backtest never pays for the same decision twice.
+
+        The provider is part of "identical inputs": two providers can serve
+        the same model id and answer with different decisions, so a run of one
+        is not the run of another. The runs written before the column existed
+        count as DeepSeek's.
+        """
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM runs WHERE status = 'finished' AND ticker = ? AND trade_date = ? AND analysts = ? AND depth = ? "
-                "AND deep_model = ? AND quick_model = ? AND memory = ? AND engine_version = ? AND COALESCE(variant, '') = ? ORDER BY finished_at LIMIT 1",
-                (ticker, trade_date, json.dumps(analysts), depth, deep_model, quick_model, memory, engine_version, variant),
+                "AND deep_model = ? AND quick_model = ? AND memory = ? AND engine_version = ? AND COALESCE(variant, '') = ? "
+                "AND COALESCE(provider, 'deepseek') = ? ORDER BY finished_at LIMIT 1",
+                (ticker, trade_date, json.dumps(analysts), depth, deep_model, quick_model, memory, engine_version,
+                 variant, provider),
             ).fetchone()
         return self._row(row) if row else None
 

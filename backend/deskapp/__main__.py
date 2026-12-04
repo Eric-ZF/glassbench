@@ -41,15 +41,42 @@ def main() -> int:
     from .events import EventBus
     from .keys import load_keys
     from .runner import RunManager
-    from .settings import DB_PATH, default_trade_date
+    from .settings import ANALYST_KEYS, DB_PATH, PROVIDERS, default_trade_date
     from .store import Store
+    from .tushare_symbols import is_a_share
+    from .variants import TUSHARE_VARIANT
+
+    # The command line is a way into the desk, so it makes the same choices
+    # the web app makes: an unknown provider or analyst is refused here, before
+    # anything is queued.
+    if args.provider not in PROVIDERS:
+        print(f"Unknown provider {args.provider!r}. Choose one of: {', '.join(PROVIDERS)}.",
+              file=sys.stderr)
+        return 2
+    analysts = [name.strip() for name in args.analysts.split(",") if name.strip()]
+    unknown = [name for name in analysts if name not in ANALYST_KEYS]
+    if not analysts or unknown:
+        print(f"Unknown analyst(s): {', '.join(unknown) or '(none given)'}. "
+              f"Choose from: {', '.join(ANALYST_KEYS)}.", file=sys.stderr)
+        return 2
+
+    # An A-share ticker takes the Tushare path, as it does on the web app: the
+    # engine's US path would read a price table rewritten by today's
+    # dividends, which is the one thing the local store exists to prevent.
+    variant = TUSHARE_VARIANT if is_a_share(args.ticker) else ""
+    if variant:
+        from .tushare_vendor import install_tushare_vendor
+
+        # The web app installs the vendor in its lifespan; the command line has
+        # to do it itself.
+        install_tushare_vendor()
 
     load_keys()
     store = Store(DB_PATH)
     bus = EventBus(store)
     manager = RunManager(store, bus, workers=1)
-    run_id = manager.submit(args.ticker, args.date or default_trade_date(), args.analysts.split(","), args.depth,
-                            args.deep_model, args.quick_model, provider=args.provider)
+    run_id = manager.submit(args.ticker, args.date or default_trade_date(), analysts, args.depth,
+                            args.deep_model, args.quick_model, provider=args.provider, variant=variant)
     print(f"run {run_id}")
     seen = 0
     done = threading.Event()

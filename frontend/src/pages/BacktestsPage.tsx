@@ -121,7 +121,9 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
   });
 
   // The preview is debounced: every keystroke in the dates would otherwise be
-  // a request for the trading calendar.
+  // a request for the trading calendar. A calendar request is one call to the
+  // vendor every time -- the Chinese calendar is fetched whole, because a
+  // calendar changes -- so the debounce is what keeps the preview cheap.
   useEffect(() => {
     if (!ready) {
       setPreview(undefined);
@@ -323,6 +325,7 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
           <div className="bt-config">
             TradingAgents {versionLabel(c.engine_version)} · {c.variant ? `${VARIANT_LABELS[c.variant] ?? c.variant} · ` : ""}{c.tickers.join(" + ")} · {dated} from {c.grid.start} to {c.grid.end} · {c.analysts.map((a) => ANALYST_NAMES[a] ?? a).join(" + ")} · memory {c.memory} ·{" "}
             <span className="mono" style={{ fontSize: 11.5 }}>{modelLabel(c.quick_model)} · {modelLabel(c.deep_model)}</span> · debate rounds {c.depth}
+            {c.provider ? <> · <span className="mono" style={{ fontSize: 11.5 }}>{c.provider}</span></> : null}
           </div>
         </div>
         <div className="bt-actions">

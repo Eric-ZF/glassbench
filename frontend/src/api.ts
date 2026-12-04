@@ -149,6 +149,8 @@ export type Backtest = {
     memory: string;
     engine_version: string;
     variant?: string;
+    /** The provider that served the models: two providers can suggest the same model ids. */
+    provider?: string;
     grid: { frequency?: string; start?: string; end?: string; grid_size?: number; sample?: number | null };
   };
   items: BacktestItem[];
