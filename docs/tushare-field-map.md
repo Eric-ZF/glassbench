@@ -310,7 +310,10 @@ is the exception: it is a **datetime string** `YYYY-MM-DD HH:MM:SS`
 
 Everything the desk fetches is accumulated in a local store
 (`backend/deskapp/tushare_store.py`), one directory per ticker
-(`state/tushare_store/<CODE>_<name>/`) and one file per dataset. The dataset's own
+(`state/tushare_store/<CODE>_<name>/`) and one file per dataset. The data that
+belongs to **no ticker** — the market-wide headline feed, the Chinese macro series
+and the trading calendar — lives in one directory of its own
+(`state/tushare_store/_market/`) instead. The dataset's own
 three properties decide how the store treats it — the **key** that tells two rows of
 that dataset apart, the **date field** the store's windows and coverage are measured
 on, and the **refresh** rule that says how much of a window may be answered from
@@ -325,6 +328,7 @@ what is already there:
 | `fina_indicator` | `(end_date, ann_date)` | **`end_date`** | always | n/a |
 | `report_rc` | `(report_date, org_name, report_title, quarter)` | `report_date` | tail | 5 days |
 | `major_news` | `(title, src, pub_time)` | `pub_time` | tail | **0 days** |
+| `trade_cal` | `(exchange, cal_date)` | `cal_date` | always | n/a |
 | `cn_cpi`, `cn_ppi`, `cn_gdp`, `cn_m`, `shibor` | `date` | `date` | tail | 5 days |
 
 Three things about that table are worth stating, because they are what the store's
