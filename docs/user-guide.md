@@ -64,8 +64,8 @@ python -m deskapp run 600519.SH \
   --analysts market,fundamentals \
   --depth 1 \
   --provider minimax-cn \
-  --deep-model MiniMax-M2.7 \
-  --quick-model MiniMax-M2.7-highspeed
+  --deep-model MiniMax-M4 \
+  --quick-model MiniMax-M3.1-Flash
 ```
 
 事件会一行行打出来 ✓（`时间 事件类型 agent 细节` ✓）。
@@ -81,8 +81,8 @@ curl -X POST http://127.0.0.1:8765/api/runs -H 'Content-Type: application/json' 
   "trade_date": "2025-11-28",
   "analysts": ["market", "fundamentals"],
   "depth": 1,
-  "deep_model": "MiniMax-M2.7",
-  "quick_model": "MiniMax-M2.7-highspeed",
+  "deep_model": "MiniMax-M4",
+  "quick_model": "MiniMax-M3.1-Flash",
   "provider": "minimax-cn",
   "variant": ""
 }'
@@ -151,6 +151,16 @@ curl -X POST http://127.0.0.1:8765/api/runs -H 'Content-Type: application/json' 
 
 - **模型 token 是主要开销** ✓：一次四分析师 run 约 6 美分（DeepSeek ✓），
   Debate rounds 从 1 加到 3 会明显变贵 ✓
+- **钱按 provider 自己的币种算** ✓：**美元模型记美元** ✓，
+  **人民币模型（MiniMax 中国端点）记人民币** ✓ ——
+  **两边的钱从不加成一个数** ✓（这里没有汇率，加起来只会是个假数 ✓）。
+  界面上每个金额都带自己的符号（`$` / `¥`）✓。
+- **缓存读比输入便宜** ✓：MiniMax 的 `prompt_tokens` **含**缓存的那部分 ✓，
+  所以计费是 **(输入 − 缓存) × 输入价 + 缓存 × 缓存读取价 + 输出 × 输出价** ✓
+  （单价在 **Settings → Model prices** 里 ✓：谁家的模型、什么币种、有没有缓存价 ✓）。
+- **token 也记下来了** ✓：流式调用默认不带 usage ✓，
+  所以 MiniMax 中国端点的流式调用开了 `stream_usage` ✓——
+  token 和钱都进数据库 ✓。
 - **数据调用几乎不花钱** ✓：同一个标的查过的数据存在本地 ✓（§4 ✓），
   第二次跑只向厂商请求缺口 ✓
 
@@ -180,12 +190,15 @@ curl -X POST http://127.0.0.1:8765/api/runs -H 'Content-Type: application/json' 
 | Sample | **可选** ✓：在周网格上均匀取 n 个日期做试点 ✓（含首尾 ✓，**试点跑过的 run 后面能复用** ✓）——第一次强烈建议先试点 ✓ |
 | Analysts / Debate rounds | 和 New run 同一套 ✓；轮数越深越贵 ✓ |
 | Provider · Models | 和 New run 同一套 ✓（回测早先是写死 DeepSeek 的 ✓，现在能选 ✓） |
-| Budget (USD) | **硬预算** ✓：再跑一次就会超就不再提交 ✓，`note` 里写明花掉多少 ✓ |
+| Budget | **硬预算** ✓：**按 provider 的币种给** ✓（选 MiniMax (CN) 就是人民币 ✓，否则是美元 ✓）——再跑一次就会超就不再提交 ✓，`note` 里写明花掉多少、是哪个币种 ✓ |
 
 表的下半部分有一行**预览** ✓：**要跑多少次 run、大概要多少钱** ✓，
 并给一个**建议预算** ✓（预估 × 1.3 ✓，留一点余量 ✓）——
 **预算在建的时候定死、改不了** ✓，所以先看一眼再定 ✓。
 （**你改过预算之后，预览就不再覆盖它** ✓。）
+
+**没有该币种的历史时，预估是未知的** ✓：没有编兜底数 ✓ ——
+**上限只按实际已花拦** ✓，所以**可能在飞的 run 会超出一次 run 的钱** ✓。
 
 两个按钮：**Create backtest** ✓（建完停在列表 ✓）和 **Create and start** ✓（建完直接开跑 ✓）。
 **表单本身不跑任何回测** ✓ —— 只有点了 "Create and start" 才会开跑 ✓。
@@ -201,10 +214,10 @@ curl -X POST http://127.0.0.1:8765/api/backtests -H 'Content-Type: application/j
   "sample": 3,
   "analysts": ["market", "fundamentals"],
   "depth": 1,
-  "deep_model": "MiniMax-M2.7",
-  "quick_model": "MiniMax-M2.7-highspeed",
+  "deep_model": "MiniMax-M4",
+  "quick_model": "MiniMax-M3.1-Flash",
   "provider": "minimax-cn",
-  "budget_usd": 3.0
+  "budget_cny": 30.0
 }'
 ```
 
@@ -214,7 +227,7 @@ curl -X POST http://127.0.0.1:8765/api/backtests -H 'Content-Type: application/j
 | `start` / `end` | 回测覆盖的区间 ✓ |
 | `sample` | **可选** ✓：在周网格上均匀取 n 个日期做试点 ✓（含首尾 ✓，**试点跑过的 run 后面能复用** ✓）——第一次强烈建议先试点 ✓ |
 | `provider` | 选填 ✓，默认 `deepseek` ✓（⚠️ **回测早先是写死 DeepSeek 的** ✓ —— 不配 DeepSeek key 的账号上任何回测都建不起来 ✓，现在能选 ✓） |
-| `budget_usd` | **硬预算** ✓：再跑一次就会超就不再提交 ✓，`note` 里写明花掉多少 ✓ |
+| `budget_usd` / `budget_cny` | **硬预算** ✓，**两个币种各管各的** ✓：给了哪个就拦哪个币种的花销 ✓，**至少要给一个** ✓（都不给 → 400 ✓）。**人民币预算没有上限** ✓（美元那个 200 的上限是当初给美元定的 ✓，不给人民币编一个 ✓） |
 
 **日期网格**：每周的**最后一个开市日** ✓。A 股回测用 **A 股的交易日历** ✓
 （Tushare 的 `trade_cal` ✓）——**美股日历会把春节那周算进去** ✓，

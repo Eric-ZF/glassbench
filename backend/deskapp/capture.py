@@ -21,10 +21,14 @@ _LOCAL_USAGE_INSTALLED = False
 
 
 def install_local_usage() -> None:
-    """Token usage for local servers (Ollama, llama.cpp, LM Studio) reached through the engine's "ollama" provider.
+    """Token usage for the providers whose streamed answers carry none.
 
-    Streamed calls to a custom base_url carry no usage unless stream_usage is on, so every local call recorded 0 tokens
-    (checked 2026-10-27 against llama-server: usage_metadata None without it, input, output and cache_read with it).
+    A streamed call to a custom base_url carries no usage unless stream_usage
+    is on, so every call to one of these recorded 0 tokens (checked 2026-10-27
+    against llama-server, and 2026-12-04 against MiniMax: usage_metadata None
+    without it, input, output and cache_read with it).
+    Only the providers that were measured are in the list: a provider that does
+    not take the option would fail the run.
     Runtime only, the engine stays unmodified."""
     global _LOCAL_USAGE_INSTALLED
     if _LOCAL_USAGE_INSTALLED:
@@ -35,12 +39,24 @@ def install_local_usage() -> None:
 
     def get_llm_with_usage(self):
         llm = get_llm(self)
-        if self.provider == "ollama":
+        if self.provider in ("ollama", "minimax", "minimax-cn"):
             llm.stream_usage = True
         return llm
 
     openai_client.OpenAIClient.get_llm = get_llm_with_usage
     _LOCAL_USAGE_INSTALLED = True
+
+
+def _cost_of(model: str, usage: dict) -> tuple[float, str] | None:
+    """What a call cost, and in which currency.
+
+    The cached tokens are part of the usage's input tokens (MiniMax counts
+    them there), so they are priced as the cache and taken out of the input.
+    """
+    tokens_in = int(usage.get("input_tokens", 0) or 0)
+    tokens_out = int(usage.get("output_tokens", 0) or 0)
+    cached = int((usage.get("input_token_details") or {}).get("cache_read", 0) or 0)
+    return estimate_cost(model, tokens_in, tokens_out, cached)
 
 
 def _text_of(content: Any) -> str:
@@ -71,7 +87,8 @@ class RunCapture(BaseCallbackHandler):
         self.current_agent: str | None = None
         self.variant = ""
         self.models_served: set[str] = set()
-        self.totals = {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
+        self.totals = {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "cost_cny": 0.0,
+                       "llm_calls": 0, "tool_calls": 0, "flags": 0}
 
     # nodes -------------------------------------------------------------------
     def on_chain_start(self, serialized, inputs, *, run_id, parent_run_id=None, metadata=None, **kwargs):
@@ -144,16 +161,20 @@ class RunCapture(BaseCallbackHandler):
             pass
         if served:
             self.models_served.add(f"{info['model']} -> {served}")
-        cost = estimate_cost(info["model"], tokens_in, tokens_out)
+        cost, currency = _cost_of(info["model"], usage) or (None, None)
         with self._lock:
             self.totals["tokens_in"] += tokens_in
             self.totals["tokens_out"] += tokens_out
-            self.totals["cost_usd"] += cost or 0.0
+            if currency == "CNY":
+                self.totals["cost_cny"] += cost or 0.0
+            else:
+                self.totals["cost_usd"] += cost or 0.0
         self.flush()
         self.bus.emit(
             self.run_id, "llm.finished", info["agent"], call=str(run_id), model=info["model"],
             duration=round(time.time() - info["start"], 3), tokens_in=tokens_in, tokens_out=tokens_out,
-            cached=cached, reasoning=reasoning, cost_usd=cost, served_model=served,
+            cached=cached, reasoning=reasoning, cost_usd=cost if currency != "CNY" else None,
+            cost_cny=cost if currency == "CNY" else None, served_model=served,
         )
 
     def on_llm_error(self, error, *, run_id, **kwargs):

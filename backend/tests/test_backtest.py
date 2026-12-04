@@ -15,8 +15,10 @@ from deskapp.store import Store
 class FakeRuns:
     """Stands in for RunManager: each submitted run finishes at once with a fixed cost and outcome."""
 
-    def __init__(self, store: Store, cost: float = 0.04, outcomes: list[str] | None = None):
+    def __init__(self, store: Store, cost: float = 0.04, outcomes: list[str] | None = None,
+                 cost_cny: float = 0.0):
         self.store, self.cost, self.outcomes = store, cost, list(outcomes or [])
+        self.cost_cny = cost_cny
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.submitted: list[tuple[str, str]] = []
         self.providers: list[str] = []
@@ -28,6 +30,7 @@ class FakeRuns:
             "id": run_id, "ticker": ticker, "trade_date": trade_date, "analysts": analysts, "depth": depth,
             "deep_model": deep_model, "quick_model": quick_model, "status": status, "created_at": time.time(),
             "started_at": time.time(), "finished_at": time.time(), "cost_usd": self.cost, "rating": "Hold",
+            "cost_cny": self.cost_cny,
             "engine_version": "test", "purpose": purpose, "backtest_id": backtest_id, "memory": memory, "variant": variant,
         })
         self.submitted.append((ticker, trade_date))
@@ -52,7 +55,7 @@ class BacktestRules(unittest.TestCase):
 
     def run_batch(self, runs, dates, budget, tickers=("AAPL", "NVDA")):
         manager = BacktestManager(self.store, runs)
-        manager.estimate_per_run = lambda analysts, depth: 0.04
+        manager.estimate_per_run = lambda analysts, depth, currency="USD": 0.04
         bt = manager.create("t", list(tickers), dates, ["fundamentals", "market"], 1, "deep", "quick", budget)
         manager._stop[bt["id"]] = __import__("threading").Event()
         manager._loop(bt["id"])
@@ -73,10 +76,10 @@ class BacktestRules(unittest.TestCase):
         """
         runs = FakeRuns(self.store)
         manager = BacktestManager(self.store, runs)
-        manager.estimate_per_run = lambda analysts, depth: 0.04
+        manager.estimate_per_run = lambda analysts, depth, currency="USD": 0.04
         bt = manager.create("t", ["600519.SH"], ["2024-06-07"], ["market"], 1,
-                            "MiniMax-M2.7", "MiniMax-M2.7-highspeed", 1.0,
-                            provider="minimax-cn")
+                            "MiniMax-M4", "MiniMax-M3.1-Flash", None,
+                            provider="minimax-cn", budget_cny=1.0)
         manager._stop[bt["id"]] = __import__("threading").Event()
         manager._loop(bt["id"])
 
@@ -116,6 +119,66 @@ class BacktestRules(unittest.TestCase):
         self.assertEqual(detail["items"][0]["status"], "failed")
         self.assertEqual(detail["items"][0]["attempts"], 2)
         self.assertIsNone(detail["items"][0]["rating"])
+
+
+class BudgetPerCurrency(unittest.TestCase):
+    """A budget caps the currency it is in, and the other currency's spending is not it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "desk.db")
+        self._version = bt_module.engine_version
+        bt_module.engine_version = lambda: "test"
+
+    def tearDown(self):
+        bt_module.engine_version = self._version
+        self.store._conn.close()
+        self.tmp.cleanup()
+
+    def _run(self, budget_usd=None, budget_cny=None, provider="minimax-cn", per_run=(0.04, 0.0)):
+        """A backtest with one run, and the budget it was given."""
+        runs = FakeRuns(self.store, cost=0.04, cost_cny=0.05)
+        manager = BacktestManager(self.store, runs)
+        manager.estimate_per_run = lambda analysts, depth, currency="USD": per_run[0] if currency == "USD" else per_run[1]
+        bt = manager.create("t", ["AAPL"], ["2025-09-12", "2025-09-19"], ["market"], 1, "deep", "quick",
+                            budget_usd, provider=provider, budget_cny=budget_cny)
+        manager._stop[bt["id"]] = __import__("threading").Event()
+        manager._loop(bt["id"])
+        return manager.detail(bt["id"])
+
+    def test_a_renminbi_budget_is_not_touched_by_dollar_spending(self):
+        """The cap is in the currency of the provider.
+
+        A run that spent 0.04 dollars has spent nothing in renminbi, so a
+        renminbi budget is not reached.
+        """
+        detail = self._run(budget_cny=1.0)
+
+        self.assertEqual(detail["status"], "finished", "the dollar spending did not stop it")
+        self.assertEqual(detail["spent_usd"], 0.08, "two runs at 0.04 dollars")
+        self.assertEqual(detail["spent_cny"], 0.10, "two runs at 0.05 renminbi")
+
+    def test_a_dollar_budget_is_not_touched_by_renminbi_spending(self):
+        """And the other way round: the dollars cap the dollars."""
+        detail = self._run(budget_usd=0.01, provider="deepseek", per_run=(0.04, 0.0))
+
+        self.assertEqual(detail["status"], "paused")
+        self.assertIn("USD", detail["note"])
+
+    def test_without_history_for_that_currency_the_estimate_is_unknown(self):
+        """No renminbi runs yet: the estimate is unknown, and nothing is made up."""
+        manager = BacktestManager(self.store, FakeRuns(self.store))
+
+        self.assertIsNone(manager.estimate_per_run(["market"], 1, "CNY"))
+        self.assertIsNotNone(manager.estimate_per_run(["market"], 1, "USD"))
+
+    def test_without_an_estimate_the_cap_is_read_from_what_was_spent(self):
+        """A renminbi budget with no estimate: the cap is what was spent."""
+        detail = self._run(budget_cny=0.01, per_run=(0.04, None))
+
+        self.assertEqual(detail["status"], "paused")
+        self.assertIn("CNY", detail["note"])
+        self.assertIn("no estimate", detail["note"])
 
 
 class BacktestPreview(unittest.TestCase):
@@ -178,6 +241,39 @@ class BacktestPreview(unittest.TestCase):
         data = res.json()
         self.assertEqual(data["estimate_per_run_usd"], 0.04)
         self.assertAlmostEqual(data["estimate_total_usd"], 0.04 * 20)
+
+    def test_a_backtest_without_a_budget_is_refused(self):
+        """A backtest with no ceiling would run on and on: the ceiling is the point."""
+        grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
+
+        res, _ = self._preview(grid, budget_usd=None)
+
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("budget", res.json()["detail"])
+
+    def test_a_renminbi_budget_is_accepted_on_its_own(self):
+        """The budget may be given in renminbi only, and the preview says which currency."""
+        grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
+
+        res, _ = self._preview(grid, budget_usd=None, budget_cny=30.0, provider="minimax-cn",
+                               deep_model="MiniMax-M4", quick_model="MiniMax-M3.1-Flash")
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["currency"], "CNY")
+
+    def test_a_currency_without_history_has_no_estimate(self):
+        """No renminbi runs yet: the estimate is empty, not a made-up number."""
+        grid = [f"2024-01-{day:02d}" for day in range(1, 11)]
+        self.api.backtests.estimate_per_run.side_effect = (
+            lambda analysts, depth, currency="USD": 0.04 if currency == "USD" else None)
+
+        res, _ = self._preview(grid, provider="minimax-cn",
+                               deep_model="MiniMax-M4", quick_model="MiniMax-M3.1-Flash")
+
+        data = res.json()
+        self.assertIsNone(data["estimate_per_run_cny"])
+        self.assertIsNone(data["estimate_total_cny"])
+        self.assertEqual(data["estimate_per_run_usd"], 0.04)
 
     def test_the_sample_shortens_the_grid(self):
         """A pilot runs fewer dates, and the preview says so."""
@@ -378,7 +474,8 @@ class ReuseAndReplay(unittest.TestCase):
         store.get_backtest.return_value = mine
         store.list_backtests.return_value = [mine, older]
         manager = mock.Mock()
-        manager.detail.return_value = {"counts": {"finished": 0}, "items": [], "spent_usd": 0.0}
+        manager.detail.return_value = {"counts": {"finished": 0}, "items": [], "spent_usd": 0.0,
+                                       "spent_cny": 0.0, "currency": "USD"}
         with mock.patch.object(api, "store", store), mock.patch.object(api, "backtests", manager):
             siblings = api._siblings("bt-1")
 

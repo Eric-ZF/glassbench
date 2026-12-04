@@ -153,6 +153,7 @@ def _finish(manager, run_id: str, answer: str, totals: dict, source: dict, serve
              detail="Run in Vibe-Trading's own app with its own prompt, tools and date, then imported. Not a controlled Glassbench run.")
     store.update_run(run_id, status="finished", finished_at=ended, rating=rating, decision=decision, models_served=served,
                      tokens_in=totals["tokens_in"], tokens_out=totals["tokens_out"], cost_usd=round(totals["cost_usd"], 6),
+                     cost_cny=round(totals["cost_cny"], 6),
                      llm_calls=totals["llm_calls"], tool_calls=totals["tool_calls"], flags=totals["flags"])
     bus.emit(run_id, "run.finished", None, at=ended, rating=rating, decision=decision, **totals)
     return run_id
@@ -177,7 +178,7 @@ def import_session(manager, session_id: str, home: Path | None = None) -> str:
     layout = vibe.LAYOUTS["single"]
     run_id = _new_run(manager, _ticker(str(start.get("prompt") or ""), recs), trade_date, model, provider, layout, t0)
     bus, agent = manager.bus, "vibe"
-    totals = {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
+    totals = {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "cost_cny": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
     bus.emit(run_id, "agent.started", agent, at=t0, visit=1)
     calls = {}
     for r in recs:
@@ -197,15 +198,20 @@ def import_session(manager, session_id: str, home: Path | None = None) -> str:
                      detail=str(r.get("issues") or "")[:300])
     for i, it in enumerate(usage.get("per_iteration") or []):
         tin, tout = int(it.get("input_tokens") or 0), int(it.get("output_tokens") or 0)
-        cost = estimate_cost(model, tin, tout)
+        cached = int(it.get("cache_read_tokens") or 0)
+        cost, currency = estimate_cost(model, tin, tout, cached) or (None, None)
         totals["llm_calls"] += 1
         totals["tokens_in"] += tin
         totals["tokens_out"] += tout
-        totals["cost_usd"] += cost or 0.0
+        if currency == "CNY":
+            totals["cost_cny"] += cost or 0.0
+        else:
+            totals["cost_usd"] += cost or 0.0
         bus.emit(run_id, "llm.started", agent, at=t0, call=f"iter-{i + 1}", model=model, prompt_chars=0)
         bus.emit(run_id, "llm.finished", agent, at=t0, call=f"iter-{i + 1}", model=model, served_model=None, tokens_in=tin,
                  tokens_out=tout, reasoning=int(it.get("reasoning_tokens") or 0), cached=int(it.get("cache_read_tokens") or 0),
-                 cost_usd=cost, duration=0)
+                 cost_usd=cost if currency != "CNY" else None,
+                 cost_cny=cost if currency == "CNY" else None, duration=0)
     end = next((r for r in reversed(recs) if r.get("type") == "end"), {})
     ended = _ts(end.get("ts"), t0)
     bus.emit(run_id, "report.updated", agent, at=ended, text=answer)
@@ -238,8 +244,12 @@ def import_swarm(manager, swarm_id: str, home: Path | None = None) -> str:
     gb_run = _new_run(manager, target, trade_date, model, provider, layout, t0)
     bus = manager.bus
     totals = {"tokens_in": int(run.get("total_input_tokens") or 0), "tokens_out": int(run.get("total_output_tokens") or 0),
-              "cost_usd": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
-    totals["cost_usd"] = estimate_cost(model, totals["tokens_in"], totals["tokens_out"]) or 0.0
+              "cost_usd": 0.0, "cost_cny": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
+    cost, currency = estimate_cost(model, totals["tokens_in"], totals["tokens_out"]) or (None, None)
+    if currency == "CNY":
+        totals["cost_cny"] = cost or 0.0
+    else:
+        totals["cost_usd"] = cost or 0.0
     for ev in _records(run_dir / "events.jsonl"):
         kind, agent, at, data = ev.get("type"), ev.get("agent_id"), _ts(ev.get("timestamp"), t0), ev.get("data") or {}
         if kind == "worker_started" and agent:

@@ -133,7 +133,7 @@ def execute(manager, run_id: str, run: dict, cancel: threading.Event) -> None:
             "--max-iter", str(VT_MAX_ITERATIONS), "--mode", run.get("variant") or "committee"]
     keys = {PROVIDERS.get(provider) or ""}
 
-    totals = {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
+    totals = {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0, "cost_cny": 0.0, "llm_calls": 0, "tool_calls": 0, "flags": 0}
     served: set[str] = set()
     finished: dict | None = None
     failure: str | None = None
@@ -141,7 +141,8 @@ def execute(manager, run_id: str, run: dict, cancel: threading.Event) -> None:
 
     def sync():
         store.update_run(run_id, tokens_in=totals["tokens_in"], tokens_out=totals["tokens_out"],
-                         cost_usd=round(totals["cost_usd"], 6), llm_calls=totals["llm_calls"],
+                         cost_usd=round(totals["cost_usd"], 6), cost_cny=round(totals["cost_cny"], 6),
+                         llm_calls=totals["llm_calls"],
                          tool_calls=totals["tool_calls"], flags=totals["flags"])
 
     if run["trade_date"] < date.today().isoformat():
@@ -182,11 +183,17 @@ def execute(manager, run_id: str, run: dict, cancel: threading.Event) -> None:
                 elif type_ == "llm.finished":
                     if line.get("served_model"):
                         served.add(f"{model} -> {line['served_model']}")
-                    cost = estimate_cost(model, line.get("tokens_in", 0), line.get("tokens_out", 0))
-                    line["cost_usd"] = cost
+                    cached = int(line.get("cached") or 0)
+                    cost, currency = estimate_cost(model, line.get("tokens_in", 0), line.get("tokens_out", 0),
+                                                  cached) or (None, None)
+                    line["cost_usd"] = cost if currency != "CNY" else None
+                    line["cost_cny"] = cost if currency == "CNY" else None
                     totals["tokens_in"] += line.get("tokens_in", 0)
                     totals["tokens_out"] += line.get("tokens_out", 0)
-                    totals["cost_usd"] += cost or 0.0
+                    if currency == "CNY":
+                        totals["cost_cny"] += cost or 0.0
+                    else:
+                        totals["cost_usd"] += cost or 0.0
                 elif type_ == "tool.called":
                     totals["tool_calls"] += 1
                 elif type_ == "data.flag":

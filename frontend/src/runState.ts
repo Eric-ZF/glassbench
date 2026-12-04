@@ -12,6 +12,8 @@ export type LlmCall = {
   cached?: number;
   reasoning?: number;
   cost?: number | null;
+  /** The currency the call was billed in: "USD" or "CNY". Empty when the model has no price. */
+  currency?: string;
   promptChars?: number;
   failed?: string;
 };
@@ -69,7 +71,7 @@ export type RunView = {
   order: string[];
   flags: Flag[];
   memory?: { chars: number; preview: string };
-  totals: { llm: number; tools: number; tokensIn: number; tokensOut: number; cost: number };
+  totals: { llm: number; tools: number; tokensIn: number; tokensOut: number; cost: number; currency: string };
   rating?: string;
   decision?: Decision;
   error?: string;
@@ -88,7 +90,7 @@ export function emptyRun(meta: Meta): RunView {
     agents: {},
     order: meta.agents.map((a) => a.id),
     flags: [],
-    totals: { llm: 0, tools: 0, tokensIn: 0, tokensOut: 0, cost: 0 },
+    totals: { llm: 0, tools: 0, tokensIn: 0, tokensOut: 0, cost: 0, currency: "USD" },
     lastSeq: 0,
   };
 }
@@ -181,10 +183,16 @@ function apply(run: RunView, meta: Meta, e: DeskEvent) {
       break;
     case "llm.finished": {
       const call = a?.llm.find((c) => c.id === p.call);
-      if (call) Object.assign(call, { end: e.ts, tokensIn: p.tokens_in, tokensOut: p.tokens_out, cached: p.cached, reasoning: p.reasoning, cost: p.cost_usd });
+      // One of the two amounts is there and the other is not: the event says
+      // which currency the call cost. A run is served by one provider, so its
+      // calls are billed in one currency.
+      const currency = p.cost_cny != null ? "CNY" : p.cost_usd != null ? "USD" : undefined;
+      const cost = (p.cost_cny ?? p.cost_usd) || 0;
+      if (call) Object.assign(call, { end: e.ts, tokensIn: p.tokens_in, tokensOut: p.tokens_out, cached: p.cached, reasoning: p.reasoning, cost, currency });
       run.totals.tokensIn += p.tokens_in || 0;
       run.totals.tokensOut += p.tokens_out || 0;
-      run.totals.cost += p.cost_usd || 0;
+      run.totals.cost += cost;
+      if (currency) run.totals.currency = currency;
       break;
     }
     case "llm.failed": {

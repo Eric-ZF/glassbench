@@ -42,7 +42,7 @@ PROVIDERS = {
     "qwen":       {"label": "Qwen",           "key": "DASHSCOPE_API_KEY",  "quick": [], "deep": []},
     "glm":        {"label": "GLM",            "key": "ZHIPU_API_KEY",      "quick": [], "deep": []},
     "minimax":    {"label": "MiniMax",        "key": "MINIMAX_API_KEY",    "quick": ["MiniMax-M2.7-highspeed", "MiniMax-M3", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M2.7", "MiniMax-M3", "MiniMax-M2.5"]},
-    "minimax-cn": {"label": "MiniMax (CN)",   "key": "MINIMAX_CN_API_KEY", "quick": ["MiniMax-M2.7-highspeed", "MiniMax-M3", "MiniMax-M2.5-highspeed"], "deep": ["MiniMax-M2.7", "MiniMax-M3", "MiniMax-M2.5"]},
+    "minimax-cn": {"label": "MiniMax (CN)",   "key": "MINIMAX_CN_API_KEY", "quick": ["MiniMax-M3.1-Flash"], "deep": ["MiniMax-M4"]},
     "mistral":    {"label": "Mistral",        "key": "MISTRAL_API_KEY",    "quick": [], "deep": []},
     "kimi":       {"label": "Kimi",           "key": "MOONSHOT_API_KEY",   "quick": [], "deep": []},
     "groq":       {"label": "Groq",           "key": "GROQ_API_KEY",       "quick": [], "deep": []},
@@ -65,22 +65,50 @@ MODELS = {
     "deep": ["deepseek-v4-pro", "deepseek-v4-flash"],
 }
 
-# USD per 1M tokens (input, output). Estimates: edit here when DeepSeek changes prices.
+# Price per 1M tokens, with the currency the provider bills in. The cache-read
+# price is what a cached input token costs; a model without one bills the cached
+# part at the input price. Estimates: edit here when a provider changes prices.
 PRICING = {
-    "deepseek-v4-flash": (0.14, 0.28),
-    "deepseek-v4-pro": (0.435, 0.87),
-    "deepseek-flash": (0.14, 0.28),  # the id AI Hedge Fund sends, and the name DeepSeek serves for v4 flash
-    "jev-1.13.0": (0.042, 0.0),  # TypeSafe bills input tokens only
+    "deepseek-v4-flash": {"in": 0.14, "out": 0.28, "currency": "USD"},
+    "deepseek-v4-pro": {"in": 0.435, "out": 0.87, "currency": "USD"},
+    "deepseek-flash": {"in": 0.14, "out": 0.28, "currency": "USD"},  # the id AI Hedge Fund sends, and the name DeepSeek serves for v4 flash
+    "jev-1.13.0": {"in": 0.042, "out": 0.0, "currency": "USD"},  # TypeSafe bills input tokens only
+    "MiniMax-M4": {"in": 5.00, "out": 20.00, "cache_read": 0.30, "currency": "CNY"},
+    "MiniMax-M3.1-Flash": {"in": 1.00, "out": 4.00, "cache_read": 0.10, "currency": "CNY"},
 }
 
 ANALYST_KEYS = ("market", "social", "news", "fundamentals")
 
 
-def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float | None:
+def currency_of(models: list[str], provider: str = "") -> str:
+    """The currency a provider bills in, read from the price of its models.
+
+    The price table is the source of truth: it says what a model costs and in
+    which currency, so a new provider only has to be priced there.
+    """
+    for model in models:
+        price = PRICING.get(model)
+        if price:
+            return str(price["currency"])
+    return "CNY" if str(provider or "").lower() == "minimax-cn" else "USD"
+
+
+def estimate_cost(model: str, tokens_in: int, tokens_out: int, cached: int = 0) -> tuple[float, str] | None:
+    """What a call cost, and in which currency.
+
+    ``cached`` is the part of ``tokens_in`` that came from the provider's
+    cache. MiniMax counts the cached tokens inside the prompt tokens (measured
+    2026-12-04: 204 including 128 cached), so they are taken out of the
+    input before the input is priced, and priced at the cache-read price.
+    """
     price = PRICING.get(model)
     if price is None:
         return None
-    return (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
+    cached = max(0, min(int(cached or 0), int(tokens_in or 0)))
+    billable_in = int(tokens_in or 0) - cached
+    cache_price = price.get("cache_read", price["in"])
+    amount = (billable_in * price["in"] + cached * cache_price + int(tokens_out or 0) * price["out"]) / 1_000_000
+    return amount, price["currency"]
 
 
 _ENGINE_VERSION: str | None = None

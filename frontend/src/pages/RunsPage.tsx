@@ -4,7 +4,7 @@ import { api, type Meta, type Run, type SearchResult, type VibeSession } from ".
 import { RunDots } from "../components/CommitteeBoard";
 import { DownloadIcon, PlusIcon } from "../components/Icons";
 import { EMPTY_FILTERS, RATINGS, RunFilters, applyFilters, engineName, modelLabel, versionLabel, versionTitle, type Filters } from "../components/RunFilters";
-import { fmtClock, fmtDate, fmtDuration, fmtPrice, fmtUsd, ratingColor } from "../format";
+import { fmtClock, fmtDate, fmtDuration, fmtPrice, fmtRunCost, ratingColor } from "../format";
 
 const ANALYST_NAMES: Record<string, string> = { market: "Market", social: "Sentiment", news: "News", fundamentals: "Fundamentals" };
 const AGENT_NAMES: Record<string, string> = {
@@ -39,7 +39,8 @@ const SORTERS: Record<SortKey, (r: Run) => number | string> = {
   trade_date: (r) => r.trade_date,
   rating: (r) => (r.rating ? RATINGS.indexOf(r.rating) : 99),
   duration,
-  cost: (r) => r.cost_usd,
+  // Each run is sorted by the amount it cost, in its own currency.
+  cost: (r) => (r.currency === "CNY" ? r.cost_cny || 0 : r.cost_usd || 0),
   flags: (r) => r.flags,
 };
 
@@ -220,7 +221,7 @@ export default function RunsPage({ meta }: { meta: Meta }) {
                       <td className="r">{lv.stop != null ? fmtPrice(lv.stop) : dash}</td>
                       <td className="r">{lv.target != null ? fmtPrice(lv.target) : dash}</td>
                       <td className="clip" title={lv.horizon ?? undefined} style={{ color: "var(--ink-2)" }}>{lv.horizon ?? dash}</td>
-                      <td className="r">{fmtUsd(r.cost_usd)}</td>
+                      <td className="r">{fmtRunCost(r)}</td>
                       <td className="r" style={{ color: r.flags ? "var(--warn)" : "var(--muted)" }}>{r.flags}</td>
                       <td className="muted" title={`${fmtDate(r.created_at)} ${fmtClock(r.created_at, false)} · ${r.started_at ? fmtDuration(duration(r)) : "not started"}`}>{fmtDate(r.created_at)}</td>
                     </tr>,
@@ -354,7 +355,7 @@ function NewRunDialog({ meta, onClose, onStarted, initialEngine = "tradingagents
   const [date, setDate] = useState(meta.default_trade_date);
   const [analysts, setAnalysts] = useState<string[]>(meta.analysts);
   const [depth, setDepth] = useState(1);
-  const providers = meta.providers ?? [{ id: "deepseek", label: "DeepSeek", key: "DEEPSEEK_API_KEY", present: true, quick: meta.models.quick, deep: meta.models.deep }];
+  const providers = meta.providers ?? [{ id: "deepseek", label: "DeepSeek", key: "DEEPSEEK_API_KEY", present: true, quick: meta.models.quick, deep: meta.models.deep, currency: "USD" }];
   const [provider, setProvider] = useState(providers[0].id);
   const prov = providers.find((p) => p.id === provider) ?? providers[0];
   const [quick, setQuick] = useState(prov.quick[0] ?? "");

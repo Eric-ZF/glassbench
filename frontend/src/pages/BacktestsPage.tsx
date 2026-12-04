@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, type Backtest, type BacktestCreate, type BacktestItem, type BacktestPreview, type Meta } from "../api";
 import { VARIANT_LABELS, modelLabel, versionLabel } from "../components/RunFilters";
-import { fmtDuration, fmtUsd, ratingColor } from "../format";
+import { currencyOf, fmtDuration, fmtMoney, ratingColor } from "../format";
 import { StatusCell } from "./RunsPage";
 
 const ANALYST_NAMES: Record<string, string> = { market: "Market", social: "Sentiment", news: "News", fundamentals: "Fundamentals" };
@@ -16,9 +16,17 @@ const BT_STATUS: Record<Backtest["status"], [string, string]> = {
 /** The suffixes that name an A-share listing: its backtest runs on the Chinese trading calendar. */
 const A_SHARE = /\.(SH|SZ|SS)$/i;
 
-/** The budget to suggest: the estimate plus a margin, so a price estimate a little off does not stop the run. */
-function suggestedBudget(p: BacktestPreview): number {
-  return Math.max(1, Math.ceil(p.estimate_total_usd * 1.3 * 100) / 100);
+/**
+ * The budget to suggest: the estimate plus a margin, so a price estimate a
+ * little off does not stop the run.
+ *
+ * Nothing is suggested when the currency has no estimate yet: a made-up
+ * number would be a made-up price.
+ */
+function suggestedBudget(p: BacktestPreview, currency: string): number | null {
+  const total = currency === "CNY" ? p.estimate_total_cny : p.estimate_total_usd;
+  if (total == null) return null;
+  return Math.max(1, Math.ceil(total * 1.3 * 100) / 100);
 }
 
 export default function BacktestsPage() {
@@ -82,12 +90,15 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
   const [sample, setSample] = useState("");
   const [analysts, setAnalysts] = useState<string[]>(["market", "fundamentals"]);
   const [depth, setDepth] = useState(1);
-  const providers = meta.providers ?? [{ id: "deepseek", label: "DeepSeek", key: "DEEPSEEK_API_KEY", present: true, quick: meta.models.quick, deep: meta.models.deep }];
+  const providers = meta.providers ?? [{ id: "deepseek", label: "DeepSeek", key: "DEEPSEEK_API_KEY", present: true, quick: meta.models.quick, deep: meta.models.deep, currency: "USD" }];
   const [provider, setProvider] = useState(providers[0].id);
   const prov = providers.find((p) => p.id === provider) ?? providers[0];
   const [quick, setQuick] = useState(prov.quick[0] ?? "");
   const [deep, setDeep] = useState(prov.deep[0] ?? "");
   const [budget, setBudget] = useState("1");
+  // The currency the runs will be billed in: the budget has to be in it, or
+  // the cap would sit in a currency nothing is ever spent in.
+  const currency = currencyOf([deep.trim(), quick.trim()], provider, meta);
   // Whether the user has set the budget themselves. A ref, not a state: the
   // preview does not depend on it, so typing in the budget box must not send
   // another preview request.
@@ -105,6 +116,11 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
   const autoName = `${list[0] ?? "Backtest"} · ${start}→${end}`;
   const budgetValue = Number(budget);
   const ready = list.length > 0 && !!start && !!end && start < end && budgetValue > 0 && analysts.length > 0;
+  // The estimate in the currency the runs will be billed in. The other currency's
+  // estimate is about other runs, not about this backtest.
+  const perRun = preview ? (currency === "CNY" ? preview.estimate_per_run_cny : preview.estimate_per_run_usd) : undefined;
+  const total = preview ? (currency === "CNY" ? preview.estimate_total_cny : preview.estimate_total_usd) : undefined;
+  const suggested = preview ? suggestedBudget(preview, currency) : null;
 
   const body = (): BacktestCreate => ({
     name: nameSet ? name : autoName,
@@ -117,7 +133,8 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
     deep_model: deep.trim(),
     quick_model: quick.trim(),
     provider,
-    budget_usd: budgetValue,
+    budget_usd: currency === "CNY" ? null : budgetValue,
+    budget_cny: currency === "CNY" ? budgetValue : null,
   });
 
   // The preview is debounced: every keystroke in the dates would otherwise be
@@ -139,7 +156,8 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
         if (seq !== previewSeq.current) return;
         setPreview(p);
         setPreviewError(undefined);
-        if (!budgetSet.current) setBudget(String(suggestedBudget(p)));
+        const suggested = suggestedBudget(p, currency);
+        if (!budgetSet.current && suggested != null) setBudget(String(suggested));
       }).catch((e: any) => {
         if (seq !== previewSeq.current) return;
         setPreview(undefined);
@@ -251,18 +269,23 @@ function NewBacktestDialog({ meta, onClose, onCreated }: { meta: Meta; onClose: 
         </div>
         <div className="row2">
           <div className="field">
-            <label htmlFor="bt-budget">Budget (USD)</label>
+            <label htmlFor="bt-budget">Budget ({currency === "CNY" ? "CNY ¥" : "USD $"})</label>
             <input id="bt-budget" className="input" type="number" min={0.01} step={0.01} value={budget} onChange={(e) => { setBudget(e.target.value); budgetSet.current = true; }} />
-            <span className="hint">A hard cap: the backtest stops when it is spent.</span>
+            <span className="hint">A hard cap in {currency}: the backtest stops when it is spent.</span>
           </div>
           <div className="field">
             <span className="label">This backtest would run</span>
             {preview ? (
               <>
                 <div className="hint">
-                  {preview.dates} date{preview.dates === 1 ? "" : "s"} × {list.length} ticker{list.length === 1 ? "" : "s"} = {preview.runs} run{preview.runs === 1 ? "" : "s"}, about {fmtUsd(preview.estimate_per_run_usd)} each (the average for this configuration) → about {fmtUsd(preview.estimate_total_usd)}
+                  {preview.dates} date{preview.dates === 1 ? "" : "s"} × {list.length} ticker{list.length === 1 ? "" : "s"} = {preview.runs} run{preview.runs === 1 ? "" : "s"}
+                  {perRun != null ? `, about ${fmtMoney(perRun, currency)} each (the average for this configuration) → about ${fmtMoney(total, currency)}` : ""}
                 </div>
-                <div className="hint">Suggested budget: {fmtUsd(suggestedBudget(preview))}</div>
+                {perRun == null ? (
+                  <div className="hint">No estimate for {currency} yet: the cap is checked against what has actually been spent.</div>
+                ) : (
+                  <div className="hint">Suggested budget: {fmtMoney(suggested, currency)}</div>
+                )}
               </>
             ) : previewError ? (
               <div className="hint" style={{ color: "var(--warn)" }}>Could not work out the cost: {previewError}</div>
@@ -298,7 +321,18 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
   const c = bt.config;
   const done = bt.counts.finished + bt.counts.failed + bt.counts.cancelled;
   const inFlight = bt.counts.running + bt.counts.queued;
-  const committed = Math.min(bt.spent_usd + inFlight * bt.estimate_per_run_usd, bt.budget_usd);
+  // The currency the provider bills in: the cap that applies is the one in it.
+  const currency = bt.currency || "USD";
+  const spent = currency === "CNY" ? bt.spent_cny : bt.spent_usd;
+  const budget = currency === "CNY" ? bt.budget_cny : bt.budget_usd;
+  const perRun = currency === "CNY" ? bt.estimate_per_run_cny : bt.estimate_per_run_usd;
+  const remaining = currency === "CNY" ? bt.estimate_remaining_cny : bt.estimate_remaining_usd;
+  const committed = perRun != null && budget != null ? Math.min(spent + inFlight * perRun, budget) : spent;
+  // A cap in the other currency is shown too: it is a cap, even if nothing is spent in it.
+  const otherCaps = [
+    currency !== "USD" && bt.budget_usd != null ? { currency: "USD", budget: bt.budget_usd, spent: bt.spent_usd } : null,
+    currency !== "CNY" && bt.budget_cny != null ? { currency: "CNY", budget: bt.budget_cny, spent: bt.spent_cny } : null,
+  ].filter((x): x is { currency: string; budget: number; spent: number } => x != null);
   const [pillClass, pillLabel] = BT_STATUS[bt.status];
   const dated = c.grid.sample ? `${c.dates.length} of ${c.grid.grid_size} weekly dates` : `${c.dates.length} weekly dates`;
 
@@ -343,14 +377,21 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
         <div className="metric"><span className="cap">Runs done</span><b>{done} / {bt.items.length}</b></div>
         <div className="metric"><span className="cap">In flight</span><b>{inFlight}</b></div>
         <div className="metric"><span className="cap">Failed</span><b style={{ color: bt.counts.failed ? "var(--bad)" : undefined }}>{bt.counts.failed}</b></div>
-        <div className="metric"><span className="cap">Est. per run</span><b>{fmtUsd(bt.estimate_per_run_usd)}</b></div>
+        <div className="metric"><span className="cap">Est. per run</span><b>{fmtMoney(perRun, currency)}</b></div>
         <div className="budget">
-          <span className="cap">Spent {fmtUsd(bt.spent_usd)} of {fmtUsd(bt.budget_usd)} cap</span>
-          <div className="budget-bar" role="img" aria-label={`Spent ${fmtUsd(bt.spent_usd)} of ${fmtUsd(bt.budget_usd)}`}>
-            <em style={{ left: 0, width: `${(committed / bt.budget_usd) * 100}%` }} />
-            <i style={{ width: `${Math.min(bt.spent_usd / bt.budget_usd, 1) * 100}%` }} />
+          <span className="cap">Spent {fmtMoney(spent, currency)} of {fmtMoney(budget, currency)} cap</span>
+          <div className="budget-bar" role="img" aria-label={`Spent ${fmtMoney(spent, currency)} of ${fmtMoney(budget, currency)}`}>
+            <em style={{ left: 0, width: `${budget ? (committed / budget) * 100 : 0}%` }} />
+            <i style={{ width: `${budget ? Math.min(spent / budget, 1) * 100 : 0}%` }} />
           </div>
-          <span className="muted" style={{ fontSize: 11.5 }}>About {fmtUsd(bt.estimate_remaining_usd)} still to spend</span>
+          <span className="muted" style={{ fontSize: 11.5 }}>
+            {perRun != null ? `About ${fmtMoney(remaining, currency)} still to spend` : `No estimate for ${currency} yet: the cap is checked against what has actually been spent`}
+          </span>
+          {otherCaps.map((o) => (
+            <span key={o.currency} className="muted" style={{ fontSize: 11.5 }}>
+              Also capped at {fmtMoney(o.budget, o.currency)} (spent {fmtMoney(o.spent, o.currency)})
+            </span>
+          ))}
         </div>
       </div>
 
@@ -381,7 +422,7 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
           </thead>
           <tbody>
             {bt.items.map((it) => (
-              <ItemRow key={`${it.date}-${it.ticker}`} it={it} onOpen={() => it.run_id && navigate(`/runs/${it.run_id}`)} />
+              <ItemRow key={`${it.date}-${it.ticker}`} it={it} currency={currency} onOpen={() => it.run_id && navigate(`/runs/${it.run_id}`)} />
             ))}
           </tbody>
         </table>
@@ -396,8 +437,9 @@ function BacktestCard({ bt, onChange }: { bt: Backtest; onChange: () => void }) 
   );
 }
 
-function ItemRow({ it, onOpen }: { it: BacktestItem; onOpen: () => void }) {
+function ItemRow({ it, currency, onOpen }: { it: BacktestItem; currency: string; onOpen: () => void }) {
   const dash = <span className="muted">—</span>;
+  const cost = currency === "CNY" ? it.cost_cny : it.cost_usd;
   const notes = [it.reused && "reused earlier run", it.attempts > 1 && `${it.attempts} attempts`].filter(Boolean).join(" · ");
   return (
     <tr onClick={onOpen} style={{ cursor: it.run_id ? "pointer" : "default" }}>
@@ -405,7 +447,7 @@ function ItemRow({ it, onOpen }: { it: BacktestItem; onOpen: () => void }) {
       <td style={{ fontWeight: 700 }}>{it.ticker}</td>
       <td>{it.status === "pending" ? <span className="muted">Waiting</span> : <StatusCell status={it.status} />}</td>
       <td className="rating" style={{ color: ratingColor(it.rating) }}>{it.rating ?? dash}</td>
-      <td className="r">{it.cost_usd ? fmtUsd(it.cost_usd) : dash}</td>
+      <td className="r">{cost ? fmtMoney(cost, currency) : dash}</td>
       <td className="r">{it.duration_s != null ? fmtDuration(it.duration_s) : dash}</td>
       <td className="muted">{notes || ""}</td>
     </tr>

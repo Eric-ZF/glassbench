@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api, type Run, type SearchResult } from "../api";
 import { DownloadIcon } from "../components/Icons";
 import { RATINGS, VARIANT_LABELS, engineLabel, engineName, modelLabel, versionLabel, versionTitle } from "../components/RunFilters";
-import { fmtDate, fmtPrice, fmtUsd, ratingColor } from "../format";
+import { costByCurrency, fmtCostByCurrency, fmtDate, fmtPrice, fmtRunCost, ratingColor } from "../format";
 import { StatusCell } from "./RunsPage";
 
 const ANALYST_NAMES: Record<string, string> = { market: "Market", social: "Sentiment", news: "News", fundamentals: "Fundamentals" };
@@ -119,19 +119,21 @@ export default function DatabasePage() {
     for (const r of shown) if (r.rating) ratings.set(r.rating, (ratings.get(r.rating) ?? 0) + 1);
     return {
       tickers: new Set(shown.map((r) => r.ticker)).size,
-      cost: shown.reduce((s, r) => s + (r.cost_usd || 0), 0),
+      // Dollars and renminbi are added separately: there is no rate here to add them with.
+      cost: fmtCostByCurrency(costByCurrency(shown), "total"),
       ratings: RATINGS.filter((x) => ratings.has(x)).map((x) => [x, ratings.get(x)!] as const),
     };
   }, [shown]);
 
   const groupFacet = GROUPS.find((g) => g.key === groupBy)!;
   const grouped = useMemo(() => {
-    const rows = new Map<string, { n: number; holds: number; rated: number; cost: number; failed: number }>();
+    const rows = new Map<string, { n: number; holds: number; rated: number; runs: Run[]; failed: number }>();
     for (const r of shown) {
       for (const v of new Set(groupFacet.values(r))) {
-        const g = rows.get(v) ?? { n: 0, holds: 0, rated: 0, cost: 0, failed: 0 };
+        const g = rows.get(v) ?? { n: 0, holds: 0, rated: 0, runs: [], failed: 0 };
         g.n += 1;
-        g.cost += r.cost_usd || 0;
+        // The runs are kept so their cost can be added per currency: a group may hold both.
+        g.runs.push(r);
         if (r.rating) {
           g.rated += 1;
           if (r.rating === "Hold") g.holds += 1;
@@ -212,7 +214,7 @@ export default function DatabasePage() {
             {summary.ratings.map(([x, n]) => (
               <span key={x}>{" · "}<span style={{ color: ratingColor(x), fontWeight: 600 }}>{x}</span> {n}</span>
             ))}
-            {" · "}{fmtUsd(summary.cost)} est.
+            {" · "}{summary.cost} est.
             {search && <span>{" · "}{search.total_hits} text matches for “{search.query}”</span>}
           </div>
 
@@ -239,17 +241,20 @@ export default function DatabasePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {grouped.map(([v, g]) => (
+                  {grouped.map(([v, g]) => {
+                    const parts = costByCurrency(g.runs);
+                    return (
                     <tr key={v}>
                       <td style={{ fontWeight: 600, color: groupBy === "rating" ? ratingColor(v) : undefined }}>{groupFacet.format ? groupFacet.format(v) : v}</td>
                       <td className="r">{g.n}</td>
                       <td className="r">{g.rated}</td>
                       <td className="r">{g.rated ? `${Math.round((g.holds / g.rated) * 100)}%` : "—"}</td>
                       <td className="r" style={{ color: g.failed ? "var(--bad)" : undefined }}>{g.failed}</td>
-                      <td className="r">{fmtUsd(g.n ? g.cost / g.n : 0)}</td>
-                      <td className="r">{fmtUsd(g.cost)}</td>
+                      <td className="r" title="The average within each currency">{fmtCostByCurrency(parts, "avg")}</td>
+                      <td className="r" title="Each currency on its own">{fmtCostByCurrency(parts, "total")}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -299,7 +304,7 @@ export default function DatabasePage() {
                           <td className="r">{d?.trader?.stop_loss != null ? fmtPrice(d.trader.stop_loss) : dash}</td>
                           <td className="mono" style={{ fontSize: 11 }}>{r.analysts.map((a) => (ANALYST_NAMES[a] ?? a)[0]).join("")}</td>
                           <td className="muted">{r.purpose === "backtest" ? "Backtest" : "Live"}</td>
-                          <td className="r">{fmtUsd(r.cost_usd)}</td>
+                          <td className="r">{fmtRunCost(r)}</td>
                           <td className="muted" title={r.id}>{fmtDate(r.created_at)}</td>
                         </tr>
                       );

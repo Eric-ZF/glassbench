@@ -14,7 +14,7 @@ import uuid
 from datetime import date, datetime
 
 from .runner import RunManager
-from .settings import ANALYST_KEYS, engine_version
+from .settings import ANALYST_KEYS, currency_of, engine_version
 from .store import TERMINAL_STATUSES, Store
 
 log = logging.getLogger("deskapp.backtest")
@@ -96,8 +96,8 @@ class BacktestManager:
 
     # --- setup -----------------------------------------------------------------
     def create(self, name: str, tickers: list[str], dates: list[str], analysts: list[str], depth: int,
-               deep_model: str, quick_model: str, budget_usd: float, grid: dict | None = None, variant: str = "",
-               provider: str = "deepseek") -> dict:
+               deep_model: str, quick_model: str, budget_usd: float | None = None, grid: dict | None = None,
+               variant: str = "", provider: str = "deepseek", budget_cny: float | None = None) -> dict:
         analysts = [a for a in ANALYST_KEYS if a in analysts]
         bt_id = time.strftime("bt-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         config = {
@@ -109,16 +109,27 @@ class BacktestManager:
         # Chronological order, tickers interleaved within each date.
         items = [{"ticker": t, "date": d, "run_ids": [], "reused": False} for d in config["dates"] for t in tickers]
         bt = {"id": bt_id, "name": name, "created_at": time.time(), "status": "ready", "config": config,
-              "items": items, "budget_usd": budget_usd}
+              "items": items, "budget_usd": budget_usd, "budget_cny": budget_cny}
         self.store.create_backtest(bt)
         return self.detail(bt_id)
 
-    def estimate_per_run(self, analysts: list[str], depth: int) -> float:
-        """Average cost of finished runs with the same analyst set and depth; fallback table otherwise."""
+    def estimate_per_run(self, analysts: list[str], depth: int, currency: str = "USD") -> float | None:
+        """Average cost of finished runs with the same analyst set and depth.
+
+        The average is in the currency the provider bills in, and it is taken
+        from the runs of that currency only: averaging dollars and renminbi
+        would be a number without a meaning. There is no fallback table for
+        renminbi: a guess would be a made-up price, and the cap is enforced on
+        what was actually spent instead.
+        """
+        column = "cost_cny" if currency == "CNY" else "cost_usd"
         rows = [r for r in self.store.list_runs(100_000)
-                if r["status"] == "finished" and r["analysts"] == analysts and r["depth"] == depth and r["cost_usd"]]
+                if r["status"] == "finished" and r["analysts"] == analysts and r["depth"] == depth
+                and r.get(column)]
         if len(rows) >= 3:
-            return sum(r["cost_usd"] for r in rows) / len(rows)
+            return sum(r[column] for r in rows) / len(rows)
+        if currency == "CNY":
+            return None
         return FALLBACK_COST_PER_RUN.get(len(analysts), 0.062) * depth
 
     # --- control ---------------------------------------------------------------
@@ -165,8 +176,17 @@ class BacktestManager:
                 cfg, items = bt["config"], bt["items"]
                 runs = self.store.runs_by_ids([rid for it in items for rid in it["run_ids"]])
                 in_flight = [r for r in runs.values() if r["status"] not in TERMINAL_STATUSES]
-                per_run = self.estimate_per_run(cfg["analysts"], cfg["depth"])
-                spent = sum((r["cost_usd"] or 0) for r in runs.values() if r.get("backtest_id") == bt_id)
+                # Each budget caps the currency it is in. The provider bills in
+                # one currency, so that is the one the cap is about.
+                currency = self._currency_of(cfg)
+                column = "cost_cny" if currency == "CNY" else "cost_usd"
+                # A budget of zero means no budget in that currency: the dollars
+                # column is NOT NULL on every database, so an absent dollar
+                # budget is written as zero.
+                budget = bt.get("budget_cny") if currency == "CNY" else bt.get("budget_usd")
+                budget = budget or None
+                per_run = self.estimate_per_run(cfg["analysts"], cfg["depth"], currency)
+                spent = sum((r.get(column) or 0) for r in runs.values() if r.get("backtest_id") == bt_id)
 
                 pending = [i for i, it in enumerate(items) if self._needs_run(it, runs)]
                 if not pending and not in_flight:
@@ -177,16 +197,26 @@ class BacktestManager:
                     continue
 
                 # Hard cap: money already spent + a full estimate for every run still in flight + the next run.
-                committed = spent + sum(max(per_run - (r["cost_usd"] or 0), 0) for r in in_flight)
-                if committed + per_run > bt["budget_usd"]:
-                    if in_flight:
-                        time.sleep(2)
-                        continue
-                    self.store.update_backtest(
-                        bt_id, status="paused",
-                        note=f"Budget cap reached: ${spent:.2f} spent of ${bt['budget_usd']:.2f}; next run estimated ${per_run:.3f}",
-                    )
-                    return
+                # Without an estimate for this currency the cap is read from what
+                # was actually spent: a run already in flight may overshoot by its
+                # own cost, and no made-up price stands in for the missing estimate.
+                if budget is not None:
+                    if per_run is not None:
+                        committed = spent + sum(max(per_run - (r.get(column) or 0), 0) for r in in_flight)
+                        over = committed + per_run > budget
+                    else:
+                        over = spent > budget
+                    if over:
+                        if in_flight:
+                            time.sleep(2)
+                            continue
+                        self.store.update_backtest(
+                            bt_id, status="paused",
+                            note=f"Budget cap reached: {spent:.2f} {currency} spent of {budget:.2f} {currency};"
+                                  + (f" next run estimated {per_run:.3f} {currency}" if per_run is not None else
+                                     " no estimate for this currency yet"),
+                        )
+                        return
 
                 idx = pending[0]
                 it = items[idx]
@@ -208,6 +238,12 @@ class BacktestManager:
             self.store.update_backtest(bt_id, status="paused", note=f"Stopped by an error: {type(exc).__name__}: {exc}"[:500])
 
     @staticmethod
+    def _currency_of(cfg: dict) -> str:
+        """The currency the provider bills in."""
+        return currency_of([cfg.get("deep_model") or "", cfg.get("quick_model") or ""],
+                           str(cfg.get("provider") or ""))
+
+    @staticmethod
     def _needs_run(item: dict, runs: dict[str, dict]) -> bool:
         if not item["run_ids"]:
             return True
@@ -226,10 +262,12 @@ class BacktestManager:
             raise KeyError(bt_id)
         cfg = bt["config"]
         runs = self.store.runs_by_ids([rid for it in bt["items"] for rid in it["run_ids"]])
-        rows, spent, counts = [], 0.0, {"finished": 0, "running": 0, "queued": 0, "failed": 0, "cancelled": 0, "pending": 0}
+        rows, spent, spent_cny, counts = [], 0.0, 0.0, {"finished": 0, "running": 0, "queued": 0, "failed": 0, "cancelled": 0, "pending": 0}
         for it in bt["items"]:
             attempts = [runs[r] for r in it["run_ids"] if r in runs]
-            spent += sum((r["cost_usd"] or 0) for r in attempts if r.get("backtest_id") == bt_id)
+            mine = [r for r in attempts if r.get("backtest_id") == bt_id]
+            spent += sum((r["cost_usd"] or 0) for r in mine)
+            spent_cny += sum((r.get("cost_cny") or 0) for r in mine)
             last = attempts[-1] if attempts else None
             status = last["status"] if last else "pending"
             counts[status] = counts.get(status, 0) + 1
@@ -238,10 +276,21 @@ class BacktestManager:
                 "attempts": len(attempts), "run_id": last["id"] if last else None,
                 "rating": last.get("rating") if last and status == "finished" else None,  # errors are never Holds
                 "cost_usd": sum((r["cost_usd"] or 0) for r in attempts),
+                "cost_cny": sum((r.get("cost_cny") or 0) for r in attempts),
                 "duration_s": round(last["finished_at"] - last["started_at"]) if last and last.get("finished_at") and last.get("started_at") else None,
             })
-        per_run = self.estimate_per_run(cfg["analysts"], cfg["depth"])
         remaining = counts["pending"] + counts["queued"] + counts["running"]
-        return {**{k: bt[k] for k in ("id", "name", "created_at", "status", "budget_usd", "note")}, "config": cfg,
-                "items": rows, "counts": counts, "spent_usd": round(spent, 4), "estimate_per_run_usd": round(per_run, 4),
-                "estimate_remaining_usd": round(remaining * per_run, 4), "estimate_total_usd": round(len(rows) * per_run, 4)}
+        per_run_usd = self.estimate_per_run(cfg["analysts"], cfg["depth"], "USD")
+        per_run_cny = self.estimate_per_run(cfg["analysts"], cfg["depth"], "CNY")
+        budgets = {"budget_usd": bt.get("budget_usd") or None, "budget_cny": bt.get("budget_cny") or None}
+        # The currency the provider bills in: the budget that caps it is the one in this currency.
+        return {**{k: bt[k] for k in ("id", "name", "created_at", "status", "note")}, **budgets,
+                "currency": self._currency_of(cfg),
+                "config": cfg, "items": rows, "counts": counts,
+                "spent_usd": round(spent, 4), "spent_cny": round(spent_cny, 4),
+                "estimate_per_run_usd": round(per_run_usd, 4) if per_run_usd is not None else None,
+                "estimate_per_run_cny": round(per_run_cny, 4) if per_run_cny is not None else None,
+                "estimate_remaining_usd": round(remaining * per_run_usd, 4) if per_run_usd is not None else None,
+                "estimate_remaining_cny": round(remaining * per_run_cny, 4) if per_run_cny is not None else None,
+                "estimate_total_usd": round(len(rows) * per_run_usd, 4) if per_run_usd is not None else None,
+                "estimate_total_cny": round(len(rows) * per_run_cny, 4) if per_run_cny is not None else None}

@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { api, type BacktestResults, type SimMetrics, type SimPeriod, type SimTicker, type VariantCompare } from "../api";
 import { Legend, LineChart, type LegendItem, type Level, type Marker, type Span } from "../components/Charts";
 import { VARIANT_LABELS, modelLabel, versionLabel } from "../components/RunFilters";
-import { fmtPrice, fmtUsd, ratingColor } from "../format";
+import { fmtMoney, fmtPrice, ratingColor } from "../format";
 
 const COLORS: Record<string, string> = {
   agents_levels: "var(--series-1)",
@@ -53,6 +53,8 @@ export default function BacktestResultsPage() {
 
   const c = data.config;
   const perTicker = c.dates.length;
+  // The currency the provider billed in: the cost is in it, not in dollars by default.
+  const spent = data.currency === "CNY" ? data.spent_cny : data.spent_usd;
   return (
     <>
       <header className="page-head">
@@ -61,7 +63,7 @@ export default function BacktestResultsPage() {
           <h1>{data.name}</h1>
           <span className="subtitle">
             TradingAgents {versionLabel(c.engine_version)}{c.variant ? ` · ${VARIANT_LABELS[c.variant] ?? c.variant}` : ""} · {c.tickers.join(" + ")} · {perTicker} decisions per stock ({c.grid.sample ? `${perTicker} of ${c.grid.grid_size} weekly dates` : "weekly"}) ·{" "}
-            {c.analysts.map((a) => ANALYST_NAMES[a] ?? a).join(" + ")} · memory {c.memory} · {modelLabel(c.quick_model)} · {modelLabel(c.deep_model)} · LLM cost {fmtUsd(data.spent_usd)}
+            {c.analysts.map((a) => ANALYST_NAMES[a] ?? a).join(" + ")} · memory {c.memory} · {modelLabel(c.quick_model)} · {modelLabel(c.deep_model)} · LLM cost {fmtMoney(spent, data.currency)}
           </span>
         </div>
         <label className="filter-field" style={{ flexShrink: 0 }}>
@@ -163,7 +165,7 @@ function VariantTable({ compare, ticker, current, cost }: { compare: VariantComp
                   <td className="r">{pct(row?.levels?.total_return)}</td>
                   <td className="r">{row?.levels ? `${row.levels.trades} / ${row.rating_only?.trades ?? 0}` : "—"}</td>
                   <td className="r">{pct(row?.buy_hold)}</td>
-                  <td className="r">{fmtUsd(v.spent_usd)}</td>
+                  <td className="r">{fmtMoney(v.currency === "CNY" ? v.spent_cny : v.spent_usd, v.currency)}</td>
                 </tr>
               );
             })}

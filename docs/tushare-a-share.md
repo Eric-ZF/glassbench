@@ -180,8 +180,9 @@ In **New run**:
   vendor call — the prices, the announcement filter and the adjustment basis all
   hang off it.
 - **Provider / models**: anything. The provider decides which model reads the data;
-  it does not change where the data comes from. (MiniMax (CN) with `MiniMax-M3` is the
-  natural pairing for a China-hosted run.)
+  it does not change where the data comes from. (MiniMax (CN) with `MiniMax-M4` for the
+  deep model and `MiniMax-M3.1-Flash` for the quick one is the natural pairing for a
+  China-hosted run; that endpoint bills in renminbi.)
 - **Analysts**: any subset. All of them run on the Tushare path.
 
 **There is no variant picker in the dialog.** The ticker decides: a ticker ending in

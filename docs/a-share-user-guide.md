@@ -52,12 +52,15 @@ token 在 [tushare.pro](https://tushare.pro/data/dashboard) 的"接口令牌"里
 | Provider | 环境变量 | 说明 |
 |---|---|---|
 | DeepSeek（默认） | `DEEPSEEK_API_KEY` | 一次完整 run 约 6 美分 ✓ |
-| MiniMax (CN) | `MINIMAX_CN_API_KEY` | 中国端点 ✓；默认用 **M2.7** ✓ |
+| MiniMax (CN) | `MINIMAX_CN_API_KEY` | 中国端点 ✓；quick 给 **M3.1-Flash** ✓、deep 给 **M4** ✓；**按人民币计价** ✓ |
 | MiniMax（国际端点） | `MINIMAX_API_KEY` | 和上面**不是同一个 key** ✓ |
 | Ollama（本地） | `OLLAMA_BASE_URL` | 不花钱，但要自己起模型服务 ✓ |
 
-> **M2.7 的实测结论**：M3 间歇性截断报告（thinking 把答案的预算挤掉了 ✓），
-> M2.7 实测 7/7 完整 ✓ —— 所以默认给的是 M2.7 ✓。
+> **中国端点换过模型** ✓：现在给的是 **M3.1-Flash**（quick）和 **M4**（deep）✓，
+> 旧的 M2.x / M3 id 已下线 ✓。这两个模型正文里没有 `<think>` 块 ✓，
+> 用量的缓存明细也带得回来 ✓（所以缓存能按缓存价算 ✓）。
+> **钱按 provider 自己的币种记** ✓：人民币模型记人民币 ✓、美元模型记美元 ✓，
+> **两边的钱从不加在一起** ✓（这里没有汇率 ✓）。
 
 ### 2.3 启动
 
@@ -225,10 +228,10 @@ curl -X POST http://127.0.0.1:8765/api/backtests \
   "end": "2025-11-28",
   "analysts": ["market", "fundamentals"],
   "depth": 1,
-  "deep_model": "MiniMax-M2.7",
-  "quick_model": "MiniMax-M2.7-highspeed",
+  "deep_model": "MiniMax-M4",
+  "quick_model": "MiniMax-M3.1-Flash",
   "provider": "minimax-cn",
-  "budget_usd": 5.0
+  "budget_cny": 50.0
 }'
 ```
 
@@ -236,8 +239,13 @@ curl -X POST http://127.0.0.1:8765/api/backtests \
   **回测早先是写死 DeepSeek 的** ✓ —— 不配 DeepSeek key 的账号上，**任何标的的回测都建不起来** ✓；
   现在能选 ✓（名字和 New run 里那个下拉框一样 ✓：`minimax-cn` / `minimax` / `deepseek` / …✓）。
   key 是在**开跑时**检查的 ✓（建回测时不查 ✓ —— 回测是先建后开的 ✓）。
-- `budget_usd` 是**硬预算** ✓（再跑一次就会超就不再提交 ✓，并在 `note` 里写明
-  "花掉多少 / 总额 / 下一次大约多少" ✓）——先算得准再放大 ✓
+- **`budget_usd` / `budget_cny` 是硬预算** ✓，**两个币种各管各的** ✓：
+  给了哪个就拦哪个币种的花销 ✓，**至少要给一个** ✓（都不给 → 400 ✓）——
+  再跑一次就会超就不再提交 ✓，并在 `note` 里写明
+  "花掉多少 / 总额 / 下一次大约多少" ✓，**是哪个币种也写明** ✓——先算得准再放大 ✓
+- **用中国端点就填人民币** ✓（`budget_cny` ✓）：MiniMax 中国端点**按人民币计价** ✓，
+  界面上预算框的符号也跟着变（`¥` ✓）——
+  **没有编任何汇率** ✓，也没有给人民币设上限 ✓
 - `sample` 可选 ✓：在周网格上均匀取 n 个日期做**试点** ✓（含首尾 ✓，
   试点跑过的 run 后面能复用 ✓）——**第一次强烈建议先试点** ✓
 - `variant` 不用填 ✓：A 股代码会自动走 Tushare 路径 ✓（和 New run 一致 ✓）
@@ -370,7 +378,7 @@ cat state/tushare_store/<代码>_<名字>/daily.index.json     # 已确认的区
 ```
 
 > 命令行那条 `run` 带 `--provider` ✓，可以选 provider ✓
-> （`--provider minimax-cn --deep-model MiniMax-M2.7 --quick-model MiniMax-M2.7-highspeed` ✓）；
+> （`--provider minimax-cn --deep-model MiniMax-M4 --quick-model MiniMax-M3.1-Flash` ✓）；
 > 填错的 provider 或分析师**在命令行就报错** ✓，不会跑起来才炸 ✓。
 > A 股代码走命令行**自动切到 Tushare** ✓（和界面一致 ✓）。
 

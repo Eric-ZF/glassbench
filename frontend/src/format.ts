@@ -1,3 +1,5 @@
+import type { Meta } from "./api";
+
 export function fmtDuration(seconds: number | null | undefined): string {
   if (seconds == null || !isFinite(seconds)) return "—";
   const s = Math.max(0, Math.round(seconds));
@@ -32,6 +34,59 @@ export function fmtUsd(n: number | null | undefined): string {
   if (n === 0) return "$0";
   if (n < 0.01) return `$${n.toFixed(4)}`;
   return `$${n.toFixed(n < 1 ? 3 : 2)}`;
+}
+
+/** An amount in the currency it was paid in: dollars or renminbi. */
+export function fmtMoney(n: number | null | undefined, currency: string | null | undefined): string {
+  if (n == null) return "—";
+  const symbol = currency === "CNY" ? "¥" : "$";
+  if (n === 0) return `${symbol}0`;
+  if (n < 0.01) return `${symbol}${n.toFixed(4)}`;
+  return `${symbol}${n.toFixed(n < 1 ? 3 : 2)}`;
+}
+
+/** A run's cost, in the currency its provider bills in. */
+export function fmtRunCost(run: { cost_usd?: number | null; cost_cny?: number | null; currency?: string | null }): string {
+  return run.currency === "CNY" ? fmtMoney(run.cost_cny, "CNY") : fmtUsd(run.cost_usd);
+}
+
+export type Costed = { cost_usd?: number | null; cost_cny?: number | null; currency?: string | null };
+
+/**
+ * What a set of runs cost, one currency at a time.
+ *
+ * Dollars and renminbi are never added together: there is no rate here that
+ * would make the sum mean anything.
+ */
+export function costByCurrency(runs: Costed[]): { currency: string; total: number; avg: number; n: number }[] {
+  const out: { currency: string; total: number; avg: number; n: number }[] = [];
+  for (const currency of ["USD", "CNY"]) {
+    const mine = runs.filter((r) => (r.currency ?? "USD") === currency);
+    if (!mine.length) continue;
+    const total = mine.reduce((s, r) => s + (currency === "CNY" ? r.cost_cny || 0 : r.cost_usd || 0), 0);
+    out.push({ currency, total, avg: total / mine.length, n: mine.length });
+  }
+  return out;
+}
+
+/** The same sums, written for a person: "$0.42 + ¥1.20". */
+export function fmtCostByCurrency(parts: { currency: string; total: number; avg: number; n: number }[], which: "total" | "avg"): string {
+  if (!parts.length) return "—";
+  return parts.map((p) => fmtMoney(p[which], p.currency)).join(" + ");
+}
+
+/**
+ * The currency a provider bills in.
+ *
+ * The price of the models decides; the provider is only the answer for a model
+ * that is not priced. The backend decides the same way, so the two agree.
+ */
+export function currencyOf(models: string[], provider: string, meta: Meta): string {
+  for (const m of models) {
+    const price = meta.pricing[m];
+    if (price) return price.currency;
+  }
+  return meta.providers.find((p) => p.id === provider)?.currency ?? "USD";
 }
 
 export function fmtBytes(n: number): string {

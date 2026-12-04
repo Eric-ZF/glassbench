@@ -314,6 +314,7 @@ class RunManager:
     def _sync_totals(self, run_id: str, capture: RunCapture) -> None:
         t = capture.totals
         self.store.update_run(run_id, tokens_in=t["tokens_in"], tokens_out=t["tokens_out"], cost_usd=round(t["cost_usd"], 6),
+                              cost_cny=round(t.get("cost_cny", 0.0), 6),
                               llm_calls=t["llm_calls"], tool_calls=t["tool_calls"], flags=t["flags"])
 
     def _finish_cancelled(self, run_id: str, capture: RunCapture | None) -> None:

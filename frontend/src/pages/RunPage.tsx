@@ -6,7 +6,7 @@ import { CommitteeBoard } from "../components/CommitteeBoard";
 import { DecisionCard, FilesCard, FlagsCard } from "../components/SideCards";
 import { StageStrip } from "../components/StageStrip";
 import { Timeline } from "../components/Timeline";
-import { fmtClockDuration, fmtTokens, fmtUsd } from "../format";
+import { fmtClockDuration, fmtMoney, fmtTokens } from "../format";
 import { useNow, useRunStream } from "../hooks";
 import { currentAgent, TERMINAL, viewMeta } from "../runState";
 
@@ -88,7 +88,7 @@ export default function RunPage({ meta }: { meta: Meta }) {
           <div className="metric"><span className="cap">LLM calls</span><b>{run.totals.llm}</b></div>
           <div className="metric"><span className="cap">Tool calls</span><b>{run.totals.tools}</b></div>
           <div className="metric"><span className="cap">Tokens</span><b>{fmtTokens(run.totals.tokensIn + run.totals.tokensOut)}</b></div>
-          <div className="metric"><span className="cap">Cost est.</span><b>{fmtUsd(run.totals.cost)}</b></div>
+          <div className="metric"><span className="cap">Cost est.</span><b>{fmtMoney(run.totals.cost, run.totals.currency)}</b></div>
           <button className={`btn${board ? " on" : ""}`} aria-pressed={board} onClick={toggleBoard}>
             {board ? "Hide committee" : "Committee board"}
           </button>

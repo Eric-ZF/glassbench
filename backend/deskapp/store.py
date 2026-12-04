@@ -67,6 +67,8 @@ MIGRATIONS = [
     ("models_served", "ALTER TABLE runs ADD COLUMN models_served TEXT"),
     # AI Hedge Fund runs: where the numbers came from. Empty means the framework's own data, as released.
     ("data_source", "ALTER TABLE runs ADD COLUMN data_source TEXT DEFAULT ''"),
+    # A renminbi cost: the provider bills in renminbi, and the dollars column would say nothing.
+    ("cost_cny", "ALTER TABLE runs ADD COLUMN cost_cny REAL"),
 ]
 
 # Which event payload fields are worth full-text search.
@@ -99,6 +101,10 @@ class Store:
         for name, ddl in MIGRATIONS:
             if name not in cols:
                 self._conn.execute(ddl)
+        # The backtest's renminbi budget lives on its own table.
+        backtest_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(backtests)")}
+        if "budget_cny" not in backtest_cols:
+            self._conn.execute("ALTER TABLE backtests ADD COLUMN budget_cny REAL")
         # Earlier labels: git describe ("v0.4.0-17-gbe952b8") or empty for the first runs, all on the same commit.
         self._conn.execute("UPDATE runs SET engine_version = '0.4.0+be952b8' WHERE engine_version IN ('', 'v0.4.0-17-gbe952b8')")
         # Backfill the search index for events stored before it existed.
@@ -223,9 +229,10 @@ class Store:
     def create_backtest(self, bt: dict) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO backtests (id, name, created_at, status, config, items, budget_usd, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO backtests (id, name, created_at, status, config, items, budget_usd, budget_cny, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (bt["id"], bt["name"], bt["created_at"], bt["status"], json.dumps(bt["config"]), json.dumps(bt["items"]),
-                 bt["budget_usd"], bt.get("note")),
+                 bt["budget_usd"] or 0.0, bt.get("budget_cny"), bt.get("note")),
             )
             self._conn.commit()
 

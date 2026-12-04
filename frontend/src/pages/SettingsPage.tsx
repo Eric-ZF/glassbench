@@ -9,6 +9,9 @@ const KEY_NAMES: Record<string, string> = {
   ALPACA_SECRET_KEY: "Alpaca secret",
 };
 
+/** A price without the trailing zeros: 5.00 reads as 5. */
+const price = (n: number) => String(Number(n.toFixed(3)));
+
 export default function SettingsPage({ meta, onBrokerChange }: { meta: Meta; onBrokerChange: (s: DeskSettings) => void }) {
   const [settings, setSettings] = useState<DeskSettings>();
   const [broker, setBroker] = useState<BrokerId>("none");
@@ -154,17 +157,21 @@ export default function SettingsPage({ meta, onBrokerChange }: { meta: Meta; onB
         </div>
         <div className="panel panel-pad settings-section">
           <h2>Model prices</h2>
-          <p className="muted">USD per million tokens, used for the cost estimates. Edit PRICING in backend/deskapp/settings.py when DeepSeek changes prices.</p>
+          <p className="muted">Price per million tokens, in the currency the provider bills in, used for the cost estimates. A cache-read price is what a cached input token costs; without one the cached part is billed at the input price. Edit PRICING in backend/deskapp/settings.py when a provider changes prices.</p>
           <table className="table compact">
             <thead>
-              <tr><th>Model</th><th className="r">Input</th><th className="r">Output</th></tr>
+              <tr><th>Model</th><th className="r">Input</th><th className="r">Output</th><th className="r">Cache read</th><th>Billed in</th></tr>
             </thead>
             <tbody>
               {Object.entries(meta.pricing).map(([m, p]) => (
                 <tr key={m} style={{ cursor: "default" }}>
                   <td className="mono">{m}</td>
-                  <td className="r">${p.input.toFixed(3)}</td>
-                  <td className="r">${p.output.toFixed(3)}</td>
+                  <td className="r">{price(p.input)}</td>
+                  <td className="r">{price(p.output)}</td>
+                  <td className="r" title={p.cache_read != null ? "The price of a token the provider read from its cache" : "No cache price: the cached part is billed at the input price"}>
+                    {p.cache_read != null ? price(p.cache_read) : <span className="muted">as input</span>}
+                  </td>
+                  <td>{p.currency === "CNY" ? "Renminbi ¥" : "US dollars $"}</td>
                 </tr>
               ))}
             </tbody>

@@ -30,7 +30,7 @@ from .backtest import BacktestManager, sample_evenly, weekly_dates
 from .runner import RunManager
 from .frameworks import frameworks as framework_sheets
 from .variants import TUSHARE_VARIANT, VARIANTS
-from .settings import AIHF_DEFAULT_MODEL, AIHF_ENGINE, AIHF_PRIVATE_DIR, ANALYST_KEYS, DB_PATH, FRONTEND_DIST, MODELS, PRICING, PROVIDERS, RUNS_DIR, VT_ENGINE, default_trade_date, engine_build, engine_version
+from .settings import AIHF_DEFAULT_MODEL, AIHF_ENGINE, AIHF_PRIVATE_DIR, ANALYST_KEYS, DB_PATH, FRONTEND_DIST, MODELS, PRICING, PROVIDERS, RUNS_DIR, VT_ENGINE, currency_of, default_trade_date, engine_build, engine_version
 from .store import TERMINAL_STATUSES, Store
 from .tushare_symbols import A_SHARE_SUFFIXES
 from .tushare_vendor import install_tushare_vendor
@@ -114,8 +114,12 @@ def meta():
         "analysts": list(ANALYST_KEYS),
         "models": MODELS,
         "providers": [{"id": pid, "label": p["label"], "key": p["key"], "present": bool(os.environ.get(p["key"])) if p["key"] else True,
-                       "quick": p["quick"], "deep": p["deep"]} for pid, p in PROVIDERS.items()],
-        "pricing": {m: {"input": p[0], "output": p[1]} for m, p in PRICING.items()},
+                       "quick": p["quick"], "deep": p["deep"],
+                       # The currency this provider bills in, so the browser never has to guess it.
+                       "currency": currency_of(p["quick"] + p["deep"], pid)} for pid, p in PROVIDERS.items()],
+        "pricing": {m: {"input": p["in"], "output": p["out"], "currency": p["currency"],
+                        **({"cache_read": p["cache_read"]} if "cache_read" in p else {})}
+                    for m, p in PRICING.items()},
         "default_trade_date": default_trade_date(),
         "engine_version": engine_version(),
         "engine_builds": {v: engine_build(v) for v in {engine_version(), *store.engine_versions()}},
@@ -261,10 +265,20 @@ def _create_aihf_runs(req: RunRequest) -> dict:
     return {"run_ids": ids}
 
 
+def _run_currency(run: dict) -> str:
+    """The currency a run's models are billed in.
+
+    The price table decides: a run on a renminbi model cost renminbi. The
+    provider is only the fallback for a model that is not priced.
+    """
+    return currency_of([run.get("deep_model") or "", run.get("quick_model") or ""], run.get("provider") or "")
+
+
 @app.get("/api/runs")
 def list_runs(limit: int = 200):
     runs = store.list_runs(limit)
     for run in runs:
+        run["currency"] = _run_currency(run)
         if run["status"] in ("running", "queued"):
             order, state = store.agent_progress(run["id"])
             run["progress"] = {"order": order, "state": state}
@@ -274,7 +288,7 @@ def list_runs(limit: int = 200):
 EXPORT_COLUMNS = [
     "id", "ticker", "trade_date", "status", "purpose", "backtest_id", "memory", "variant", "data_source", "models_served", "engine", "engine_version", "engine_adjusted", "provider", "rating", "research_recommendation", "trader_action", "entry_price",
     "stop_loss", "price_target", "time_horizon", "analysts", "debate_rounds", "quick_model", "deep_model",
-    "started_at", "duration_s", "llm_calls", "tool_calls", "tokens_in", "tokens_out", "cost_usd_est", "flags", "error",
+    "started_at", "duration_s", "llm_calls", "tool_calls", "tokens_in", "tokens_out", "currency", "cost_usd_est", "cost_cny_est", "flags", "error",
 ]
 
 
@@ -295,7 +309,10 @@ def _export_row(run: dict) -> dict:
         "started_at": datetime.fromtimestamp(started).isoformat(timespec="seconds") if started else "",
         "duration_s": round(run["finished_at"] - started) if started and run.get("finished_at") else "",
         "llm_calls": run["llm_calls"], "tool_calls": run["tool_calls"], "tokens_in": run["tokens_in"],
-        "tokens_out": run["tokens_out"], "cost_usd_est": round(run["cost_usd"] or 0, 6), "flags": run["flags"],
+        "tokens_out": run["tokens_out"],
+        # Both amounts, and the currency the run was billed in: the two are never one number.
+        "currency": _run_currency(run),
+        "cost_usd_est": round(run["cost_usd"] or 0, 6), "cost_cny_est": round(run.get("cost_cny") or 0, 6), "flags": run["flags"],
         "error": run.get("error") or "",
     }
 
@@ -330,6 +347,7 @@ def get_run(run_id: str):
     run = store.get_run(run_id)
     if run is None:
         raise HTTPException(404, "Run not found")
+    run["currency"] = _run_currency(run)
     return run
 
 
@@ -400,12 +418,23 @@ class BacktestRequest(BaseModel):
     depth: int = Field(default=1, ge=1, le=5)
     deep_model: str = "deepseek-v4-pro"
     quick_model: str = "deepseek-v4-flash"
-    budget_usd: float = Field(gt=0, le=200)
+    budget_usd: float | None = Field(default=None, gt=0, le=200)
+    budget_cny: float | None = Field(default=None, gt=0)
     variant: str = ""
     provider: str = "deepseek"
 
     _tickers = field_validator("tickers")(RunRequest.clean_tickers.__func__)
     _analysts = field_validator("analysts")(RunRequest.known_analysts.__func__)
+
+
+def _check_a_budget(req: BacktestRequest) -> None:
+    """A backtest without a budget has no ceiling, and the ceiling is the point.
+
+    Each budget is in the currency of the provider that runs the backtest, and
+    at least one of them has to be given.
+    """
+    if req.budget_usd is None and req.budget_cny is None:
+        raise HTTPException(400, "A backtest needs a budget: give budget_usd or budget_cny")
 
 
 @app.post("/api/backtests")
@@ -438,10 +467,11 @@ def create_backtest(req: BacktestRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     dates = sample_evenly(grid, req.sample) if req.sample else grid
+    _check_a_budget(req)
     return backtests.create(req.name, req.tickers, dates, req.analysts, req.depth, req.deep_model, req.quick_model,
                             req.budget_usd, grid={"frequency": "weekly", "start": req.start, "end": req.end,
                                                   "grid_size": len(grid), "sample": req.sample}, variant=variant,
-                            provider=req.provider)
+                            provider=req.provider, budget_cny=req.budget_cny)
 
 
 @app.post("/api/backtests/preview")
@@ -467,10 +497,16 @@ def preview_backtest(req: BacktestRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     dates = sample_evenly(grid, req.sample) if req.sample else grid
-    per_run = backtests.estimate_per_run(req.analysts, req.depth)
+    _check_a_budget(req)
+    currency = currency_of([req.deep_model, req.quick_model], req.provider)
+    per_run_usd = backtests.estimate_per_run(req.analysts, req.depth, "USD")
+    per_run_cny = backtests.estimate_per_run(req.analysts, req.depth, "CNY")
     runs = len(dates) * len(req.tickers)
-    return {"grid_size": len(grid), "dates": len(dates), "runs": runs,
-            "estimate_per_run_usd": per_run, "estimate_total_usd": per_run * runs}
+    return {"grid_size": len(grid), "dates": len(dates), "runs": runs, "currency": currency,
+            "estimate_per_run_usd": per_run_usd, "estimate_total_usd": per_run_usd * runs
+            if per_run_usd is not None else None,
+            "estimate_per_run_cny": per_run_cny, "estimate_total_cny": per_run_cny * runs
+            if per_run_cny is not None else None}
 
 
 @app.get("/api/backtests")
@@ -520,6 +556,7 @@ def _siblings(bt_id: str) -> list[dict]:
             detail = backtests.detail(bt["id"])
             out.append({"id": bt["id"], "name": bt["name"], "variant": cfg.get("variant", ""), "status": bt["status"],
                         "finished": detail["counts"]["finished"], "total": len(detail["items"]), "spent_usd": detail["spent_usd"],
+                        "spent_cny": detail["spent_cny"], "currency": detail["currency"],
                         "created_at": bt["created_at"]})
     order = {"": 0, "prompt_pre1196": 1, "pit_valuation": 2, "edgar_statements": 3, "edgar_valuation": 4}
     return sorted(out, key=lambda s: (order.get(s["variant"], 9), s["created_at"]))
@@ -608,6 +645,7 @@ def backtest_results(bt_id: str, cost_bps: float = 10):
     prices = _prices_note(detail["config"].get("variant", ""))
     result = {
         "backtest_id": bt_id, "name": detail["name"], "config": detail["config"], "spent_usd": detail["spent_usd"],
+        "spent_cny": detail["spent_cny"], "currency": detail["currency"],
         "tickers": tickers, "combined": combined,
         "assumptions": {"cost_bps": cost_bps, "fill": "next session open", "cash_return": 0.0, "hold_add": sim.HOLD_ADD,
                         "prices": prices,

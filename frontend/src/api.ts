@@ -36,8 +36,9 @@ export type Meta = {
   agents: AgentMeta[];
   analysts: string[];
   models: { quick: string[]; deep: string[] };
-  providers: { id: string; label: string; key: string | null; present: boolean; quick: string[]; deep: string[] }[];
-  pricing: Record<string, { input: number; output: number }>;
+  providers: { id: string; label: string; key: string | null; present: boolean; quick: string[]; deep: string[]; currency: string }[];
+  /** What a model costs per million tokens, in the currency the provider bills in. */
+  pricing: Record<string, { input: number; output: number; currency: string; cache_read?: number }>;
   default_trade_date: string;
   engine_version?: string;
   engine_builds?: Record<string, EngineBuild>;
@@ -95,6 +96,10 @@ export type Run = {
   tokens_in: number;
   tokens_out: number;
   cost_usd: number;
+  /** The renminbi cost, for a provider that bills in renminbi. Empty for the runs that cost dollars. */
+  cost_cny: number | null;
+  /** The currency this run was billed in: "USD" or "CNY". */
+  currency: string;
   llm_calls: number;
   tool_calls: number;
   flags: number;
@@ -130,6 +135,7 @@ export type BacktestItem = {
   run_id: string | null;
   rating: string | null;
   cost_usd: number;
+  cost_cny: number;
   duration_s: number | null;
 };
 export type Backtest = {
@@ -137,7 +143,11 @@ export type Backtest = {
   name: string;
   created_at: number;
   status: "ready" | "running" | "paused" | "finished" | "cancelled";
-  budget_usd: number;
+  /** Each budget caps the currency it is in. Empty means no budget in that currency. */
+  budget_usd: number | null;
+  budget_cny: number | null;
+  /** The currency the provider bills in: the budget that caps this backtest is the one in it. */
+  currency: string;
   note: string | null;
   config: {
     tickers: string[];
@@ -156,9 +166,13 @@ export type Backtest = {
   items: BacktestItem[];
   counts: Record<string, number>;
   spent_usd: number;
-  estimate_per_run_usd: number;
-  estimate_remaining_usd: number;
-  estimate_total_usd: number;
+  spent_cny: number;
+  estimate_per_run_usd: number | null;
+  estimate_per_run_cny: number | null;
+  estimate_remaining_usd: number | null;
+  estimate_remaining_cny: number | null;
+  estimate_total_usd: number | null;
+  estimate_total_cny: number | null;
 };
 
 export type SimMetrics = {
@@ -186,7 +200,7 @@ export type SimPeriod = {
   opened_by: { n: number; side: "buy" | "sell"; reasons: string[]; run_id: string | null; price: number; weight_before: number; weight_after: number } | null;
 };
 export type SimStrategy = { key: string; label: string; equity: number[]; weights: number[]; drawdown: number[]; trades?: SimTrade[]; periods?: SimPeriod[]; metrics: SimMetrics };
-export type BacktestSibling = { id: string; name: string; variant: string; status: Backtest["status"]; finished: number; total: number; spent_usd: number };
+export type BacktestSibling = { id: string; name: string; variant: string; status: Backtest["status"]; finished: number; total: number; spent_usd: number; spent_cny: number; currency: string };
 export type VariantCompare = {
   variants: (BacktestSibling & {
     views: Record<string, { ratings: Record<string, number>; levels: SimMetrics | null; rating_only: SimMetrics | null; buy_hold: number | null }>;
@@ -210,6 +224,8 @@ export type BacktestResults = {
   name: string;
   config: Backtest["config"];
   spent_usd: number;
+  spent_cny: number;
+  currency: string;
   tickers: SimTicker[];
   combined: SimTicker | null;
   siblings?: BacktestSibling[];
@@ -228,15 +244,21 @@ export type BacktestCreate = {
   deep_model: string;
   quick_model: string;
   provider: string;
-  budget_usd: number;
+  /** The budget in each currency. At least one of them has to be given. */
+  budget_usd?: number | null;
+  budget_cny?: number | null;
 };
 /** What a backtest would run, and what it would cost. Nothing is created to get it. */
 export type BacktestPreview = {
   grid_size: number;
   dates: number;
   runs: number;
-  estimate_per_run_usd: number;
-  estimate_total_usd: number;
+  /** The currency the provider bills in: the estimate that counts is the one in it. */
+  currency: string;
+  estimate_per_run_usd: number | null;
+  estimate_total_usd: number | null;
+  estimate_per_run_cny: number | null;
+  estimate_total_cny: number | null;
 };
 
 export type FlowNode = { id: string; label: string; kind: "quick" | "deep" | "data" | "rule"; sub?: string };

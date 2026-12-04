@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import { argsSummary, fmtClock, fmtDuration, fmtTokens, fmtUsd, firstLine } from "../format";
+import { argsSummary, fmtClock, fmtDuration, fmtMoney, fmtTokens, firstLine } from "../format";
 import { agentDuration, type AgentView, type RunView, type ToolCall } from "../runState";
 import { ChevronIcon } from "./Icons";
 import { Markdown } from "./Markdown";
@@ -15,6 +15,7 @@ export function AgentDetail({ runId, run, agent, now }: { runId: string; run: Ru
   const tokensIn = agent.llm.reduce((s, c) => s + (c.tokensIn || 0), 0);
   const tokensOut = agent.llm.reduce((s, c) => s + (c.tokensOut || 0), 0);
   const cost = agent.llm.reduce((s, c) => s + (c.cost || 0), 0);
+  const currency = agent.llm.find((c) => c.currency)?.currency ?? "USD";
   const models = [...new Set(agent.llm.map((c) => c.model.replace("deepseek-", "")))].join(", ");
   const dur = agentDuration(agent, now);
 
@@ -48,7 +49,7 @@ export function AgentDetail({ runId, run, agent, now }: { runId: string; run: Ru
         <div className="kv-foot">
           <span>Tokens in <b>{fmtTokens(tokensIn)}</b></span>
           <span>out <b>{fmtTokens(tokensOut)}</b></span>
-          <span>Cost <b>{fmtUsd(cost)}</b> <span className="muted">est.</span></span>
+          <span>Cost <b>{fmtMoney(cost, currency)}</b> <span className="muted">est.</span></span>
         </div>
       )}
     </div>

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, type Run, type SearchResult } from "../api";
 import type { EngineBuild } from "../api";
-import { fmtTokens, fmtUsd, ratingColor } from "../format";
+import { costByCurrency, fmtCostByCurrency, fmtTokens, ratingColor } from "../format";
 
 export const RATINGS = ["Buy", "Overweight", "Hold", "Underweight", "Sell", "REVIEW"];
 const STATUSES: Run["status"][] = ["finished", "running", "queued", "failed", "cancelled"];
@@ -150,7 +150,8 @@ export function RunFilters({
     for (const r of shown) if (r.rating) counts.set(r.rating, (counts.get(r.rating) ?? 0) + 1);
     return {
       tickers: new Set(shown.map((r) => r.ticker)).size,
-      cost: shown.reduce((s, r) => s + (r.cost_usd || 0), 0),
+      // Dollars and renminbi are added separately: there is no rate here to add them with.
+      cost: fmtCostByCurrency(costByCurrency(shown), "total"),
       tokens: shown.reduce((s, r) => s + r.tokens_in + r.tokens_out, 0),
       ratings: RATINGS.filter((x) => counts.has(x)).map((x) => [x, counts.get(x)!] as const),
     };
@@ -201,7 +202,7 @@ export function RunFilters({
             </span>
           ))}
           {" · "}
-          {fmtTokens(summary.tokens)} tokens · {fmtUsd(summary.cost)} est.
+          {fmtTokens(summary.tokens)} tokens · {summary.cost} est.
         </span>
       </div>
 
