@@ -71,6 +71,14 @@ def main() -> int:
               f"then restart Glassbench.", file=sys.stderr)
         return 2
 
+    # The memory settlement is the engine's own: it reads the closes of the
+    # instrument and of the benchmark. It is installed for every run, because
+    # a run settles the pending entries of every ticker in the shared log, and
+    # an A-share decision in there has to be settled on A-share prices.
+    from .tushare_settlement import install_settlement_substitution
+
+    install_settlement_substitution()
+
     # An A-share ticker takes the Tushare path, as it does on the web app: the
     # engine's US path would read a price table rewritten by today's
     # dividends, which is the one thing the local store exists to prevent.

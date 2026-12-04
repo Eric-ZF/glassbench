@@ -410,6 +410,35 @@ is a missing data point, a few days early is information from the future. A peri
 that had not been published by the as-of date is **not in the answer**, and every
 period in the table carries the day it was published.
 
+### 4.8 The shared memory settles against the CSI 300
+
+The engine settles a past decision once its holding window has traded: it takes
+the instrument's closes and the benchmark's closes, and writes a reflection
+into the memory log. The shared memory is on by default, so that reflection is
+read by every later run.
+
+**An A-share decision is now scored against the CSI 300 (`000300.SH`)**, on
+**Tushare's** prices: the stock's closes are the store's raw bar times the raw
+adjustment factor (the total-return series Yahoo's `auto_adjust` serves), and
+the benchmark's are the index's points — an index carries no dividends, so
+there is nothing to adjust.
+
+Before this it was scored against **SPY**: the engine picks the benchmark by
+the exchange suffix, and its map has no `.SH`, `.SZ` or `.SS`. The reflection
+therefore compared an A-share decision with the US market, in dollars, and it
+went into the shared log where every later A-share run reads it.
+
+**This is not a look-ahead.** Every number a settlement used carries the
+`resolution_date` of the last bar it read, the engine filters on
+`resolved <= as_of`, and the returns are ratios, so the adjustment factors
+cancel. It is a question of the data being right, not of the future leaking in.
+
+A US decision is unchanged: still SPY, still Yahoo.
+
+The path follows the **symbol**, not the run's variant: the shared log holds
+the decisions of both markets, and a run settles the pending entries of every
+ticker in it.
+
 The macro series live in the store's market directory (§1.2) — they belong to no
 ticker — and their period is stored as the **end** of the period, because the release
 lag is counted from there.

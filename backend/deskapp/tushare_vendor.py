@@ -16,6 +16,7 @@ from typing import Callable
 from .tushare_macro import get_tushare_macro_data
 from .tushare_market import get_tushare_indicators, get_tushare_stock
 from .tushare_news import get_tushare_global_news, get_tushare_news
+from .tushare_settlement import install_settlement_substitution
 from .tushare_snapshot import install_snapshot_substitution
 from .tushare_statements import (
     get_tushare_balance_sheet,
@@ -60,4 +61,10 @@ def install_tushare_vendor() -> int:
     # helper for it. It is installed here, with the vendor, so it is in place
     # before any run can start.
     install_snapshot_substitution()
+    # The memory settlement is the engine's own too: it reads the closes of the
+    # instrument and of the benchmark. It is installed here because a run
+    # settles the pending entries of every ticker in the shared log -- the
+    # A-share decisions in it have to be settled on A-share prices, whichever
+    # kind of run is doing the settling.
+    install_settlement_substitution()
     return len(TUSHARE_METHODS)

@@ -169,6 +169,10 @@ SPECS: dict[str, DatasetSpec] = {
     # The Chinese trading calendar: one row per exchange per calendar day.
     # Shanghai and Shenzhen close on the same days, so one calendar serves both.
     "trade_cal": DatasetSpec("trade_cal", ("exchange", "cal_date"), "cal_date", "always"),
+    # The Chinese index series: the CSI 300, the benchmark the A-share decisions
+    # are scored against. An index carries no dividends, so it has no
+    # adjustment factor.
+    "index_daily": DatasetSpec("index_daily", ("ts_code", "trade_date"), "trade_date", "tail"),
 }
 
 

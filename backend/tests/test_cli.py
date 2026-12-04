@@ -86,6 +86,26 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 2)
         manager.return_value.submit.assert_not_called()
 
+    def test_a_run_installs_the_memory_settlement(self):
+        """The settlement is installed for every run, not only for A-shares.
+
+        The shared log holds the decisions of both markets, and a run settles
+        the pending entries of every ticker in it -- so an A-share decision in
+        there has to be settled on A-share prices, whichever kind of run is
+        doing the settling.
+        """
+        import pandas as pd
+        from tradingagents.memory import settlement as engine_settlement
+
+        saved = engine_settlement.get_closes
+        self.addCleanup(setattr, engine_settlement, "get_closes", saved)
+        engine_settlement.get_closes = lambda *a, **k: pd.Series(dtype=float)
+
+        self._submit(["deskapp", "run", "NVDA"])
+
+        self.assertTrue(getattr(engine_settlement.get_closes, "_desk_tushare_settlement", False),
+                        "the settlement was installed for a US run")
+
 
 if __name__ == "__main__":
     unittest.main()
